@@ -3,6 +3,11 @@
 Boreas shows these notes from the **Release notes** link when a new version is available.
 Newest version first.
 
+## Unreleased
+
+- **A cardwire GPU backend over system D-Bus.** Select Firmware / eBPF / cardwire in the GPU engine row, or use `boreasctl gpu-backend cardwire` to use an installed, running `cardwired` service. With this backend the GPU mode card shows cardwire's modes: Eco maps to Integrated, Standard to Hybrid, and Smart to cardwire's Smart, where Boreas leaves the decisions to cardwire (in cardwire 0.12 the dGPU stays off until you allow an app in cardwire). Optimized is not shown with this backend; cardwire's own `cardwire config battery-auto-switch` does that job. Firmware remains the default and the embedded eBPF helper remains available. The eBPF engine and `cardwired` cannot run together, so switching between them asks first and then handles the service: choosing eBPF while `cardwired` runs stops and disables it, choosing cardwire while it is stopped enables and starts it (`boreasctl gpu-backend ebpf --stop-cardwired`, `boreasctl gpu-backend cardwire --start-cardwired`); a failed switch puts the service and the previous engine back. Tested with cardwire 0.12.3 on a ROG Strix G713PV (Eco, Standard, Smart, leaving the backend, a reboot in Eco and in Smart). Setup, transitions and limits are in docs/gpu-engine.md
+- **A refused GPU mode is no longer saved.** When Eco is refused (for example because a display is connected to the dGPU), the saved mode stays as it was, so the next boot or a backend switch does not ask for Eco again
+
 ## 0.1.12
 
 - **Eco and Optimized with a Radeon dGPU, through the eBPF engine (experimental).** On a laptop with a Radeon dGPU next to the processor's integrated GPU, switch on **eBPF engine (no-reboot Eco)** in the GPU mode card and Eco and Optimized appear; Standard removes the block again, without a reboot. The helper tells the two AMD GPUs apart by itself and refuses any layout it is not sure about. It is tested on an NVIDIA laptop and by unit tests, and is waiting for its first run on a Radeon one: if you have such a laptop, try it and open an issue with what you saw. Nothing changes on NVIDIA laptops. How it works and what is still open are in docs/gpu-engine.md

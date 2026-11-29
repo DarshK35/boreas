@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from PySide6.QtCore import QLibraryInfo, QPointF, QSettings, QSize, Qt, QTimer, QTranslator, QUrl
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QGridLayout, QHBoxLayout, QLabel,
                                QMenu, QMessageBox, QPushButton, QSlider, QStackedWidget,
@@ -26,12 +26,14 @@ from .widgets import (Segmented, Switch, ValueSlider, card, fan_icon, footer_bar
 AUTOSTART = os.path.expanduser("~/.config/autostart/boreas.desktop")
 AUTOSTART_ENTRY = ("[Desktop Entry]\nType=Application\nName=Boreas\n"
                    "Exec=boreas --hidden\nIcon=boreas\nX-GNOME-Autostart-enabled=true\n")
-GPU_LABELS = [("eco", "Eco"), ("standard", "Standard"), ("optimized", "Optimized"), ("ultimate", "Ultimate")]
+GPU_LABELS = [("eco", "Eco"), ("standard", "Standard"), ("optimized", "Optimized"), ("smart", "Smart"),
+              ("ultimate", "Ultimate")]
 GPU_HINTS = {
     "eco": "dGPU off, longest battery life",
     "standard": "Hybrid: the iGPU drives the display, the dGPU when needed",
     "optimized": "Eco on battery, Standard on AC",
     "ultimate": "The display runs directly on the dGPU (MUX), needs a reboot",
+    "smart": "cardwire decides per app: the dGPU stays off until an app is allowed in cardwire",
 }
 # Always hold the dGPU device open; not counted in the status line (the tooltip still lists them)
 GPU_SYSTEM_USERS = ("systemd", "systemd-logind", "nvidia-powerd", "nvidia-persiste")
@@ -292,18 +294,23 @@ class MainWindow(QWidget):
         # GPU
         card_, lay, self.gpu_info = card(_("GPU mode"))
         self.gpu_seg = Segmented(self.set_gpu)
-        for (key, label), w in zip(GPU_LABELS, (75, 105, 115, 100)):
+        for (key, label), w in zip(GPU_LABELS, (75, 105, 115, 85, 100)):
             self.gpu_seg.add(key, _(label), w)
         self.gpu_group = self.gpu_seg.group
         lay.addWidget(row(_("Mode"), self.gpu_seg, height=SEG_ROW))
         self.gpu_label = hint()
         lay.addWidget(self.gpu_label)
-        self.gpu_ebpf_div = hline()
-        lay.addWidget(self.gpu_ebpf_div)
-        self.gpu_ebpf = Switch()
-        self.gpu_ebpf.clicked.connect(self.set_gpu_backend)
-        self.gpu_ebpf_row = row(_("eBPF engine (no-reboot Eco)") + " · " + _("Experimental"), self.gpu_ebpf, height=56)
-        lay.addWidget(self.gpu_ebpf_row)
+        self.gpu_backend_div = hline()
+        lay.addWidget(self.gpu_backend_div)
+        self.gpu_backend_seg = Segmented(self.set_gpu_backend)
+        for key, label, tooltip in (
+                ("firmware", _("Firmware"), _("Eco through the laptop firmware; needs a reboot")),
+                ("ebpf", "eBPF", _("Boreas's built-in engine: Eco without a reboot")),
+                ("cardwire", "cardwire", _("Uses the installed cardwire service: Eco without a reboot"))):
+            self.gpu_backend_seg.add(key, label).setToolTip(tooltip)
+        self.gpu_backend_row = row(_("GPU engine") + " · " + _("Experimental"),
+                                   self.gpu_backend_seg, height=SEG_ROW)
+        lay.addWidget(self.gpu_backend_row)
         self.gpu_card = card_
         cl.addWidget(card_)
 
@@ -794,38 +801,66 @@ class MainWindow(QWidget):
         if g:
             target = s.get("gpu_target") or g["mode"]
             active = g["mode"]
+            if target == "optimized" and not g.get("has_optimized", g["has_eco"]):
+                target = active
             for b in self.gpu_group.buttons():
                 k = b.property("key")
                 b.setChecked(k == self._held("gpu", target if target == "optimized" else active))
                 if k == "ultimate":
                     b.setEnabled(g["has_mux"])
-                if k in ("eco", "optimized"):
-                    # not offered at all where the service refuses them (on the firmware backend: a Radeon dGPU, no dgpu_disable)
+                if k == "eco":
                     b.setVisible(g["has_eco"])
+                if k == "optimized":
+                    b.setVisible(g.get("has_optimized", g["has_eco"]))
+                if k == "smart":
+                    b.setVisible(bool(g.get("has_smart")))
+                    b.setToolTip(_(GPU_HINTS["smart"]))
+                b.ensurePolished()
+                font = QFont(b.font())
+                font.setWeight(QFont.Medium)
+                b.setMinimumWidth(max(b.fontMetrics().horizontalAdvance(b.text()),
+                                      QFontMetrics(font).horizontalAdvance(b.text())) + 2 * u(6))
+            margins = self.gpu_seg.layout().contentsMargins()
+            needed = sum(b.minimumWidth() for b in self.gpu_group.buttons() if not b.isHidden())
+            self.gpu_seg.setFixedWidth(max(u(340), needed + margins.left() + margins.right()
+                                          + 2 * self.gpu_seg.frameWidth()))
             text = _(GPU_HINTS.get(target, ""))
             tip = ""
             if g["pending_reboot"] or (target == "ultimate") != (active == "ultimate"):
                 text += " · " + _("waiting for a reboot")
             elif target == "eco" and active != "eco":
                 text += " · " + _("dGPU in use, will be applied on the next boot")
-            if g.get("backend") == "ebpf":
+            backend = g.get("backend")
+            if backend in ("ebpf", "cardwire"):
                 engine = g.get("engine") or {}
-                text = tr_msg(g.get("backend_error") or "") or ("eBPF · " + str(engine.get("policy", "?"))
+                name = "eBPF" if backend == "ebpf" else "cardwire"
+                policy = _("Smart") if engine.get("policy") == "smart" else str(engine.get("policy", "?"))
+                text = tr_msg(g.get("backend_error") or "") or (name + " · " + policy
                     + " · " + str(engine.get("power_state") or "?")
                     + " / " + str(engine.get("runtime_status") or "?"))
                 rtd3 = engine.get("rtd3_status")
-                if rtd3 and any(word in rtd3.lower() for word in ("disabled", "not supported")):
+                if backend == "ebpf" and rtd3 and any(word in rtd3.lower() for word in ("disabled", "not supported")):
                     text += " · RTD3: " + rtd3
-                summary, tip = gpu_users_summary(engine.get("users") or [])
+                # In Smart cardwire blocks the dGPU per process: holders of the device node
+                # (the compositor, Steam) do not keep it awake, so the count would mislead.
+                smart = backend == "cardwire" and engine.get("policy") == "smart"
+                summary, tip = ("", "") if smart else gpu_users_summary(engine.get("users") or [])
                 if summary:
                     text += " · " + summary
             self.gpu_label.setText(text)
             self.gpu_label.setToolTip(tip)
             self.gpu_info.setText(f"GPU {t['gpu']}°" if "gpu" in t else (g.get("dgpu_runtime") or ""))
-            ebpf_avail = bool(g.get("ebpf_available") or g.get("backend") == "ebpf")
-            self.gpu_ebpf_div.setVisible(ebpf_avail)
-            self.gpu_ebpf_row.setVisible(ebpf_avail)
-            self.gpu_ebpf.setChecked(self._held("gpu_backend", g.get("backend")) == "ebpf")
+            visible = 0
+            for b in self.gpu_backend_seg.buttons():
+                key = b.property("key")
+                offered = key == "firmware" or bool(g.get(f"{key}_available") or backend == key)
+                if key == "cardwire" and g.get("cardwire_installed"):
+                    offered = True
+                b.setVisible(offered)
+                visible += offered
+            self.gpu_backend_div.setVisible(visible > 1)
+            self.gpu_backend_row.setVisible(visible > 1)
+            self.gpu_backend_seg.set_checked(self._held("gpu_backend", backend))
 
         od = s["attrs"].get("panel_overdrive")
         self.overdrive_row.setVisible(od is not None)
@@ -886,7 +921,9 @@ class MainWindow(QWidget):
     def _build_tray_menu(self):
         s = self.status
         sig = (tuple((x["id"], x["name"]) for x in s.get("modes", [])), s.get("mode"),
-               s.get("gpu_target"), (s.get("gpu") or {}).get("mode"), (s.get("gpu") or {}).get("has_eco"))
+               s.get("gpu_target"), (s.get("gpu") or {}).get("mode"), (s.get("gpu") or {}).get("has_eco"),
+               (s.get("gpu") or {}).get("has_optimized"),
+               (s.get("gpu") or {}).get("has_smart"))
         if getattr(self, "_menu_sig", None) == sig or self.tray_menu.isVisible():
             return
         self._menu_sig = sig
@@ -899,8 +936,14 @@ class MainWindow(QWidget):
         if s.get("gpu"):
             m.addSeparator()
             target = s.get("gpu_target") or s["gpu"]["mode"]
+            if target == "optimized" and not s["gpu"].get("has_optimized", s["gpu"].get("has_eco")):
+                target = s["gpu"]["mode"]
             for k, label in GPU_LABELS:
-                if k in ("eco", "optimized") and not s["gpu"].get("has_eco"):
+                if k == "eco" and not s["gpu"].get("has_eco"):
+                    continue
+                if k == "optimized" and not s["gpu"].get("has_optimized", s["gpu"].get("has_eco")):
+                    continue
+                if k == "smart" and not s["gpu"].get("has_smart"):
                     continue
                 act = QAction(f"GPU: {_(label)}", m, checkable=True, checked=k == target)
                 act.triggered.connect(lambda _=False, key=k: self._tray_pick(self.set_gpu, key))
@@ -1021,9 +1064,26 @@ class MainWindow(QWidget):
                       "this usually happens at reboot."))
         self.action("set_gpu", after=after, hold=("gpu", target), target=target)
 
-    def set_gpu_backend(self):
-        backend = "ebpf" if self.gpu_ebpf.isChecked() else "firmware"
-        self.action("set_gpu_backend", hold=("gpu_backend", backend), backend=backend)
+    def set_gpu_backend(self, backend):
+        g = self.status.get("gpu") or {}
+        if backend == self._held("gpu_backend", g.get("backend")):
+            return
+        flags = {}
+        if backend == "ebpf" and backend != g.get("backend") and g.get("cardwire_active"):
+            r = QMessageBox.question(self, _("GPU engine"), _("The eBPF engine cannot run together with cardwired. Boreas will stop and disable the cardwired service. Continue?"))
+            if r != QMessageBox.Yes:
+                if self.status:
+                    self.render()
+                return
+            flags["stop_cardwired"] = True
+        elif backend == "cardwire" and g.get("cardwire_installed") and not g.get("cardwire_active") and not g.get("cardwire_available"):
+            r = QMessageBox.question(self, _("GPU engine"), _("cardwired is not running. Boreas will enable and start the cardwired service. Continue?"))
+            if r != QMessageBox.Yes:
+                if self.status:
+                    self.render()
+                return
+            flags["start_cardwired"] = True
+        self.action("set_gpu_backend", hold=("gpu_backend", backend), backend=backend, **flags)
 
     def set_overdrive(self):
         self.action("set_overdrive", value=1 if self.overdrive.isChecked() else 0)

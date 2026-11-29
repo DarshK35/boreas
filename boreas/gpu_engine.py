@@ -1,4 +1,4 @@
-"""Private Rust eBPF helper, opt-in through the UI/CLI backend setting.
+"""GPU backend routing and the private Rust eBPF helper.
 
 No public socket and no automatic fallback to firmware on a helper failure.
 The child owns BPF links for its whole lifetime; closing stdin releases them.
@@ -273,8 +273,17 @@ def set_config_backend(value: str | None) -> None:
 
 def get():
     global _instance
+    from .gpu_cardwire import Client
+    choice = backend()
+    cardwire = choice == "cardwire"
+    if _instance is not None and (getattr(_instance, "_backend_name", choice) != choice
+                                  or isinstance(_instance, Client) != cardwire):
+        reset()
+        if _instance is not None:
+            raise OSError("Could not restore nvidia-powerd")
     if _instance is None:
-        _instance = Engine()
+        _instance = Client() if cardwire else Engine()
+    _instance._backend_name = choice
     return _instance
 
 
@@ -284,7 +293,7 @@ def reap():
     Collects the exited child (no zombie) and brings nvidia-powerd back once. It never starts
     a helper; that stays with the next explicit request."""
     engine = _instance
-    if engine is None or engine.process is None or not engine.lock.acquire(blocking=False):
+    if not isinstance(engine, Engine) or engine.process is None or not engine.lock.acquire(blocking=False):
         return
     try:
         if engine.process.poll() is not None and engine.powerd_stopped and not engine.restore_failed:
@@ -296,7 +305,7 @@ def reap():
         engine.lock.release()
 
 
-def reset():
+def reset(release=True):
     """Explicit user transition permits a fresh child; faults never auto-restart.
 
     Called by the backend switch and by an explicit GPU mode request that finds
@@ -306,9 +315,15 @@ def reset():
     if _instance is not None:
         old = _instance
         try:
-            old.close(strict=True)
+            from .gpu_cardwire import Client
+            if isinstance(old, Client) and not release:
+                old.close()
+            else:
+                old.close(strict=True)
             _instance = None
         except OSError as exc:
+            if not isinstance(old, Engine):
+                raise
             # nvidia-powerd did not come back. The user still gets a fresh helper instead of a
             # dead end until boreasd restarts; the new one inherits the pending restore, so the
             # next Standard request tries it again.
@@ -319,8 +334,11 @@ def reset():
             _instance.restore_failed = True
 
 
-def selected():
+def backend():
     env = os.environ.get("BOREAS_GPU_BACKEND")
-    if env is not None:
-        return env == "ebpf"
-    return _config_backend == "ebpf"
+    value = env if env is not None else _config_backend
+    return value if value in ("firmware", "ebpf", "cardwire") else "firmware"
+
+
+def selected():
+    return backend() in ("ebpf", "cardwire")

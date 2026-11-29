@@ -44,8 +44,8 @@ def call(cmd: str, timeout: float = 30, **kw) -> dict:
 USAGE = """usage: boreasctl COMMAND
   status                  status (JSON)
   mode silent|balanced|turbo|next|prev|<id>
-  gpu eco|standard|optimized|ultimate
-  gpu-backend firmware|ebpf
+  gpu eco|standard|optimized|ultimate|smart
+  gpu-backend firmware|ebpf|cardwire [--stop-cardwired|--start-cardwired]
   charge 40..100          charge limit
   kbd 0..3                keyboard backlight
   cputemp 75..95|default  CPU temperature target of the active mode
@@ -77,7 +77,16 @@ def main(argv: list[str] | None = None) -> int:
             if r.get("deferred"):
                 print("dGPU in use: " + ", ".join(r["busy"]))
         elif a[0] == "gpu-backend" and len(a) > 1:
-            r = call("set_gpu_backend", backend=a[1].lower(), timeout=90)
+            backend, flags = a[1].lower(), {}
+            if len(a) > 2:
+                if a[2:] == ["--stop-cardwired"] and backend == "ebpf":
+                    flags["stop_cardwired"] = True
+                elif a[2:] == ["--start-cardwired"] and backend == "cardwire":
+                    flags["start_cardwired"] = True
+                else:
+                    print("error: invalid gpu-backend option", file=sys.stderr)
+                    return 1
+            r = call("set_gpu_backend", backend=backend, timeout=90, **flags)
             print(f"GPU backend: {r.get('backend')}")
         elif a[0] == "charge" and len(a) > 1:
             call("set_charge_limit", value=int(a[1]))

@@ -386,6 +386,7 @@ class Daemon:
         service_change = None
         unit_state = None
         original_mode = None
+        helper_unblocked = False
         try:
             if backend == "ebpf" and stop_cardwired:
                 unit_state = gpu_cardwire.service_state()
@@ -416,6 +417,13 @@ class Daemon:
                 if start_cardwired and not gpu_cardwire.service_active():
                     unit_state = gpu_cardwire.service_state()
                     if not unit_state[0]:  # Never take over a service someone else just started.
+                        helper = gpu.gpu_engine._instance if previous == "ebpf" else None
+                        if (helper is not None and helper.process is not None and helper.process.poll() is None
+                                and helper.request("status").get("policy") == "eco"):
+                            # cardwired finds the dGPU only when it starts, and eBPF Eco blocks its
+                            # DRM nodes: lift the block first. The Eco target is written to cardwire.
+                            helper_unblocked = True
+                            helper.set_eco(False)
                         service_change = "start"
                         gpu_cardwire.change_service("enable", now=True)
                         gpu_cardwire.wait_ready()
@@ -499,7 +507,7 @@ class Daemon:
                     gpu.gpu_engine.set_config_backend(previous)
                 # Restore only the old engine policy; a rejected opt-in must never
                 # trigger firmware writes or driver detach as a side effect.
-                if (switched or previous_released) and previous in ("ebpf", "cardwire"):
+                if (switched or previous_released or helper_unblocked) and previous in ("ebpf", "cardwire"):
                     mux = hw.get_attr("gpu_mux_mode")
                     if target == gpu.ULTIMATE or (mux and mux.current == 0):
                         gpu.gpu_engine.get().set_eco(False)

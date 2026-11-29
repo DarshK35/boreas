@@ -501,10 +501,21 @@ Strix G713PV (RTX 4060), with `cardwired` running and Boreas 0.1.12 plus this ba
     With cardwire put in Integrated outside Boreas while Firmware was selected, the switch
     was refused before the service was touched ("The eBPF engine needs an NVIDIA dGPU"),
     because Integrated hides the dGPU.
+  - eBPF in Eco to cardwire with `--start-cardwired`: Boreas first sets the eBPF engine to
+    Standard, because eBPF Eco blocks the dGPU's device nodes and `cardwired` looks for GPUs
+    only when it starts (without this step cardwire did not see the dGPU and did not offer
+    Integrated; Boreas refused and put everything back). With the step the switch took 2.6
+    seconds and cardwire went to Integrated. The dGPU reached D3cold about 50 seconds later:
+    `cardwired` woke it while starting, so this is slower than Eco with `cardwired` already
+    running.
+  - A reboot right after a switch: after eBPF in Eco with `cardwired` stopped and disabled,
+    the machine came up with eBPF in Eco, `cardwired` did not start and the dGPU was in
+    D3cold. After cardwire in Standard with `cardwired` enabled, it came up with
+    `cardwired` running, cardwire in Hybrid and cardwire selected in Boreas, with no notice.
 
 Not yet tested on hardware: a rollback that has to write an earlier cardwire mode back
 after selecting eBPF from Firmware, a rollback after starting `cardwired`, switching
-while a display is on the dGPU, a reboot right after a switch, Smart with a display on
+while a display is on the dGPU, Smart with a display on
 the dGPU, allowing an app in Smart, how long the dGPU stays awake on battery in Smart,
 AMD dGPUs and cardwire 0.13. Unit
 tests cover the display refusal, AMD discovery and the 0.13 reply format with a fake

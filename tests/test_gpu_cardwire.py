@@ -3053,3 +3053,54 @@ class CardwireTests(CardwireIsolation):
         self.assertEqual(self.bus.service_changes()[-1], ['systemctl', 'enable', '--now', 'cardwired.service'])
         self.assertTrue(self.bus.active)
         self.assertEqual((self.bus.mode, d.cfg['gpu_backend'], d.cfg['gpu_target']), (1, 'firmware', 'eco'))
+
+    def start_from_running_ebpf_eco(self, failure=None):
+        """cardwire 0.12 finds the dGPU only when it starts; eBPF Eco blocks its DRM nodes."""
+        d = self.make_daemon('ebpf', 'eco')
+        self.bus.active = self.bus.owner = False
+        self.bus.unit_file_state = 'disabled'
+        helper = gpu_engine.get()
+        helper.process = Mock()
+        helper.process.poll.return_value = None
+        policy, order = ['eco'], []
+
+        def set_eco(engine, enabled):
+            policy[0] = 'eco' if enabled else 'standard'
+            order.append(policy[0])
+
+        real = self.bus.run
+
+        def run(args, **kwargs):
+            if args[:3] == ['systemctl', 'enable', '--now']:
+                order.append('start')
+                self.bus.modes = [1, 3] if policy[0] == 'eco' else [0, 1, 3]
+            return real(args, **kwargs)
+
+        self.run.side_effect = run
+        self.bus.ignore_write = failure == 'mode'
+        with patch.object(gpu_engine.Engine, 'request', side_effect=lambda cmd: {'policy': policy[0]}), \
+                patch.object(gpu_engine.Engine, 'set_eco', autospec=True, side_effect=set_eco), \
+                patch.object(gpu_engine.Engine, 'close'):
+            if failure:
+                with self.assertRaisesRegex(OSError, 'cardwire did not apply the requested policy'):
+                    d.set_gpu_backend('cardwire', start_cardwired=True)
+            else:
+                d.set_gpu_backend('cardwire', start_cardwired=True)
+        return d, policy, order
+
+    def test_start_flag_from_ebpf_eco_unblocks_the_dgpu_before_cardwired_starts(self):
+        d, policy, order = self.start_from_running_ebpf_eco()
+        self.assertEqual(order, ['standard', 'start'])
+        self.assert_service(True, True)
+        self.assert_selection(d, 'cardwire', 'eco')
+        self.assertEqual(self.bus.mode, 0)
+
+    def test_failed_start_from_ebpf_eco_puts_the_helper_back_in_eco_after_the_stop(self):
+        d, policy, order = self.start_from_running_ebpf_eco(failure='mode')
+        self.assertEqual(order, ['standard', 'start', 'eco'])
+        self.assertEqual(self.bus.service_changes(), [
+            ['systemctl', 'enable', '--now', 'cardwired.service'],
+            ['systemctl', 'disable', '--now', 'cardwired.service']])
+        self.assert_service(False, False)
+        self.assert_selection(d, 'ebpf', 'eco')
+        self.assertEqual(policy[0], 'eco')

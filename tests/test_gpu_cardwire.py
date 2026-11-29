@@ -352,8 +352,26 @@ class CardwireTests(CardwireIsolation):
         self.assertEqual(len(log.getvalue().splitlines()), 1)
         self.assertEqual(len(self.bus.calls), 1)
         self.bus.error = None
-        with patch.object(gpu_cardwire.time, "monotonic", return_value=gpu_cardwire._read_failure[0] + 30):
+        # One second past the window: exactly +READ_RETRY can round to just under it.
+        with patch.object(gpu_cardwire.time, "monotonic",
+                          return_value=gpu_cardwire._read_failure[0] + gpu_cardwire.READ_RETRY + 1):
             self.assertEqual(self.client.request("status")["policy"], "standard")
+
+    def test_status_retries_after_the_window_whatever_the_clock_value(self):
+        # A small monotonic clock (a fresh boot or CI runner) once made t + 30 - t < 30.
+        self.bus.error = "org.freedesktop.DBus.Error.Failed: unavailable"
+        clock = [0.0]
+        self.patch(gpu_cardwire.time, "monotonic", side_effect=lambda: clock[0])
+        for start in (17.3, 123.456789, 363.214553262, 4321.0987654321):
+            with self.subTest(start=start):
+                gpu_cardwire.clear_caches()
+                self.bus.error = "org.freedesktop.DBus.Error.Failed: unavailable"
+                clock[0] = start
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(OSError):
+                    self.client.request("status")
+                self.bus.error = None
+                clock[0] = start + gpu_cardwire.READ_RETRY + 1
+                self.assertEqual(self.client.request("status")["policy"], "standard")
 
     def test_changed_error_is_logged(self):
         with contextlib.redirect_stderr(io.StringIO()) as log:

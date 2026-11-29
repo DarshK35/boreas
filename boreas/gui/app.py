@@ -43,6 +43,13 @@ AURA_LABELS = {**dict(AURA_MODES), "zones": "Zones", "star": "Star", "rain": "Ra
 AURA_ZONES = ("zones", "Zones")
 AURA_ZONE_COUNT = 4
 AURA_TWO_COLORS = ("breathe",)  # the effects that use the second color
+
+
+def aura_two_colors(mode, status) -> bool:
+    """Whether the effect takes a second color. The firmware path of a TUF keyboard takes one, also for breathe."""
+    return mode in AURA_TWO_COLORS and not (status or {}).get("aura_one_color")
+
+
 AURA_NO_COLOR = ("zones", "heatmap", "gpu", "battery")  # the color comes from the zones or from the machine
 AURA_SPEEDS = [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")]
 
@@ -1041,7 +1048,7 @@ class MainWindow(QWidget):
         """Only the color controls the chosen effect uses are on screen."""
         mode = self.aura_mode.currentData()
         self.aura_color.setVisible(mode not in AURA_NO_COLOR)
-        self.aura_color2.setVisible(mode in AURA_TWO_COLORS)
+        self.aura_color2.setVisible(aura_two_colors(mode, self.status))
         self.aura_zone_row.setVisible(mode == AURA_ZONES[0])
         self.aura_zone_line.setVisible(mode == AURA_ZONES[0])
 
@@ -1084,7 +1091,7 @@ class MainWindow(QWidget):
     def set_aura(self):
         self._show_color2()
         mode = self.aura_mode.currentData()
-        two = self.color2 if mode in AURA_TWO_COLORS else None
+        two = self.color2 if aura_two_colors(mode, self.status) else None
         self.action("set_aura", mode=mode,
                     color=[self.color.red(), self.color.green(), self.color.blue()],
                     color2=[two.red(), two.green(), two.blue()] if two else None,

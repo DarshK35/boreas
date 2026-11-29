@@ -1088,6 +1088,15 @@ class TestAuraSecondColor(unittest.TestCase):
         self.choose("rainbow")
         self.assertTrue(w.aura_color2.isHidden())
 
+    def test_no_second_color_on_a_one_color_keyboard(self):
+        w = self.w
+        w.status["aura_one_color"] = True    # a TUF keyboard lit through the firmware
+        w.color2 = A.QColor(0, 0, 255)
+        w.render()
+        self.choose("breathe")
+        self.assertTrue(w.aura_color2.isHidden())
+        self.assertIsNone(self.sent[-1][1]["color2"])
+
     def test_no_second_color_until_one_is_picked(self):
         self.choose("breathe")
         self.assertIsNone(self.sent[-1][1]["color2"])

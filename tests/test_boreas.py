@@ -2337,6 +2337,49 @@ class TestAuraZonesAndFollow(Base):
             d.status()
         self.assertEqual(len(asked), 2)                         # no answer is not asked again either
 
+    def tuf_only(self):
+        """A TUF laptop: no Aura USB device, the firmware path instead."""
+        import shutil
+        shutil.rmtree(R + "/sys/class/hidraw")
+        put(R + aura.TUF_RGB, "")
+
+    def test_tuf_keyboard_is_colored_through_the_firmware(self):
+        self.assertFalse(aura.tuf_available())
+        self.assertEqual(aura.tuf_line("breathe", (1, 2, 3), "fast"), "1 1 1 2 3 2")
+        self.assertEqual(aura.tuf_line("strobe", (255, 0, 0), keep=False), "0 10 255 0 0 1")
+        self.assertEqual(aura.modes_for(aura.TUF), ["static", "breathe", "cycle", "strobe", *aura.FOLLOW_MODES])
+        self.tuf_only()
+        self.assertIsNone(aura.find_device())
+        self.assertTrue(aura.available())
+        aura.apply("static", (255, 128, 0), speed="slow")
+        self.assertEqual(hw.read(aura.TUF_RGB), "1 0 255 128 0 0")
+        aura.show((0, 140, 255))                                # a follow color is not stored
+        self.assertEqual(hw.read(aura.TUF_RGB), "0 0 0 140 255 1")
+        with self.assertRaises(ValueError):
+            aura.apply("rainbow", (1, 2, 3))
+        with self.assertRaises(ValueError):
+            aura.apply_zones([(1, 2, 3)] * aura.ZONE_COUNT)
+        self.assertEqual(hw.read(aura.TUF_RGB), "0 0 0 140 255 1")
+
+    def test_tuf_keyboard_in_the_service(self):
+        self.assertFalse(TestDaemon.make(self).status()["aura_one_color"])
+        self.tuf_only()
+        d = TestDaemon.make(self)
+        s = d.status()
+        self.assertTrue(s["aura_device"])
+        self.assertTrue(s["aura_one_color"])
+        self.assertEqual(s["aura_modes"], aura.modes_for(aura.TUF))
+        self.set_aura(d, mode="breathe", color=[10, 20, 30])
+        self.assertEqual(hw.read(aura.TUF_RGB), "1 1 10 20 30 1")
+        self.assertEqual(self.packets(), [])                    # nothing went to a USB device
+
+    def test_usb_keyboard_wins_over_the_firmware_path(self):
+        put(R + aura.TUF_RGB, "")
+        aura.apply("static", (1, 2, 3))
+        self.assertEqual(hw.read(aura.TUF_RGB), "")
+        self.assertNotEqual(self.packets(), [])
+        self.assertNotEqual(TestDaemon.make(self).aura_kind(), aura.TUF)
+
     def test_per_key_effect_numbers(self):
         self.assertEqual([aura.message(m, (1, 2, 3))[3] for m in ("star", "rain", "highlight", "laser", "ripple",
                                                                  "comet", "flash")], [4, 5, 6, 7, 8, 11, 12])

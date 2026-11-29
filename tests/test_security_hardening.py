@@ -199,7 +199,7 @@ def gui_requests():
     with patch.object(F, "run_async", side_effect=lambda fn, cb: fn()):
         F.FansWindow._apply(page)
     color = Mock(**{"red.return_value": 255, "green.return_value": 255, "blue.return_value": 255})
-    window = SimpleNamespace(_show_color2=Mock(), action=capture, color=color, color2=color,
+    window = SimpleNamespace(_show_color2=Mock(), action=capture, status={}, color=color, color2=color,
                              zone_colors=[color] * A.AURA_ZONE_COUNT,
                              aura_speed=Mock(**{"currentData.return_value": "normal"}))
     for mode in A.AURA_LABELS:

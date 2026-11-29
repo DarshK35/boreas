@@ -858,10 +858,13 @@ class TestSmuBridgeBackend(unittest.TestCase):
 
 
 class TestBridgeOptInWarning(unittest.TestCase):
+    ATTRS = {"ppt_pl1_spl": hw.Attr("ppt_pl1_spl", 55, 30, 130, None, None)}
+
     def test_requested_but_unusable_bridge_is_reported(self):
         c = thermal.Controller()
         with patch.object(c.bridge, "requested", return_value=True), \
                 patch.object(c.bridge, "available", return_value=False), \
+                patch.object(c, "attributes", return_value=self.ATTRS), \
                 patch.object(ryzen, "detect", return_value=None):
             msg = c.opt_in_warning()
         self.assertIn("not in the supported list", msg)
@@ -870,6 +873,17 @@ class TestBridgeOptInWarning(unittest.TestCase):
                 patch.object(c.bridge, "available", return_value=False), \
                 patch.object(ryzen, "detect", return_value=ryzen.FAMILIES[(0x19, 0x61)]):
             self.assertIn("not loaded", c.opt_in_warning())
+
+    def test_no_fallback_is_promised_without_power_limits(self):
+        c = thermal.Controller()                                # a TUF A15 FA506QM: no AM00, no ppt_*
+        with patch.object(c.bridge, "requested", return_value=True), \
+                patch.object(c.bridge, "available", return_value=False), \
+                patch.object(c, "attributes", return_value={}), \
+                patch.object(ryzen, "detect", return_value=ryzen.FAMILIES[(0x19, 0x61)]):
+            msg = c.opt_in_warning()
+        self.assertIn("not loaded", msg)
+        self.assertNotIn("using power-feedback", msg)
+        self.assertIn("no CPU temperature target", msg)
 
     def test_no_warning_without_opt_in_or_when_usable(self):
         c = thermal.Controller()

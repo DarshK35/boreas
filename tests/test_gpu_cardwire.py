@@ -1008,6 +1008,17 @@ class CardwireTests(CardwireIsolation):
         self.assertEqual([w[-1] for w in self.bus.writes()], ["1", "0"])
         self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "eco")
 
+    def test_refused_explicit_eco_keeps_the_saved_mode(self):
+        # The saved mode is what a later backend switch and the next boot apply.
+        d = self.make_daemon("cardwire", "standard")
+        self.bus.mode = 1
+        self.put("/sys/class/drm/card1-HDMI-A-1/status", "connected")
+        with self.assertRaisesRegex(OSError, "refusing Eco"):
+            d.handle({"cmd": "set_gpu", "target": "eco"})
+        self.assertFalse(self.bus.writes())
+        self.assertEqual(d.cfg["gpu_target"], "standard")
+        self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "standard")
+
     def test_explicit_standard_replaces_smart_and_optimized_is_refused(self):
         ac = self.patch(hw, "ac_online", return_value=True)
         for target, online, writes in (("standard", True, ["1"]), ("standard", False, ["1"]),

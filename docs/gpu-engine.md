@@ -512,11 +512,17 @@ Strix G713PV (RTX 4060), with `cardwired` running and Boreas 0.1.12 plus this ba
     the machine came up with eBPF in Eco, `cardwired` did not start and the dGPU was in
     D3cold. After cardwire in Standard with `cardwired` enabled, it came up with
     `cardwired` running, cardwire in Hybrid and cardwire selected in Boreas, with no notice.
+  - A display on the dGPU during a switch: with a TV on the HDMI port and Standard selected,
+    cardwire to eBPF took 1.3 seconds and eBPF to cardwire 1.1 to 1.4 seconds; the picture
+    stayed on and Standard was kept. Eco was refused by both engines ("A display is
+    connected to the dGPU; refusing Eco"). Before a fix, the refused Eco stayed saved, so
+    the next switch to cardwire asked cardwire for Eco and was refused (Boreas put
+    everything back); a refused mode now leaves the saved mode as it was. Smart with the TV
+    connected was refused the same way ("A display is connected to the dGPU; refusing
+    Smart"), cardwire stayed in Hybrid and Standard stayed saved.
 
 Not yet tested on hardware: a rollback that has to write an earlier cardwire mode back
-after selecting eBPF from Firmware, a rollback after starting `cardwired`, switching
-while a display is on the dGPU, Smart with a display on
-the dGPU, allowing an app in Smart, how long the dGPU stays awake on battery in Smart,
+after selecting eBPF from Firmware, allowing an app in Smart, how long the dGPU stays awake on battery in Smart,
 AMD dGPUs and cardwire 0.13. Unit
 tests cover the display refusal, AMD discovery and the 0.13 reply format with a fake
 D-Bus.

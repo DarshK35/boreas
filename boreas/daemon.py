@@ -1061,9 +1061,18 @@ class Daemon:
                     reason = gpu.eco_refusal(gpu.state())
                     if reason:
                         raise ValueError(reason)
+                saved = c["gpu_target"]
                 c["gpu_target"] = req["target"]
                 c.save()
-                return self.apply_gpu_target(req["target"], explicit=True)
+                try:
+                    return self.apply_gpu_target(req["target"], explicit=True)
+                except Exception:
+                    # A refused mode must not stay saved: a backend switch and the next
+                    # boot would apply it. A postponed Eco returns normally and stays.
+                    if c["gpu_target"] == req["target"]:
+                        c["gpu_target"] = saved
+                        c.save()
+                    raise
             if cmd == "set_gpu_backend":
                 return self.set_gpu_backend(req.get("backend"),
                                             stop_cardwired=req.get("stop_cardwired") is True,

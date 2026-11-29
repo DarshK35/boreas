@@ -117,7 +117,7 @@ def sanitize_settings(data: dict) -> None:
             data[key] = DEFAULT[key]
     if data["gpu_target"] not in ("eco", "standard", "optimized", "ultimate"):
         data["gpu_target"] = None
-    if data["gpu_backend"] not in ("firmware", "ebpf"):
+    if data["gpu_backend"] not in ("firmware", "ebpf", "cardwire"):
         data["gpu_backend"] = "firmware"
     for key in ("charge_limit", "kbd_brightness", "overdrive"):
         if not _int(data[key]):

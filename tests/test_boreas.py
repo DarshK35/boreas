@@ -20,6 +20,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from boreas import aura, config, daemon, fans, gpu, hw, ryzen  # noqa: E402
 from boreas import client  # noqa: E402
+try:
+    from .test_gpu_engine import CardwireIsolation
+except ImportError:
+    from test_gpu_engine import CardwireIsolation
 
 R = TMP + "/root"
 ARM = R + hw.ARMOURY
@@ -123,14 +127,37 @@ def build_tree():
         "model\t\t: 97\nmodel name\t: AMD Ryzen 9 7845HX with Radeon Graphics\n\nprocessor\t: 1\n")
 
 
-class Base(unittest.TestCase):
+class Base(CardwireIsolation):
     def setUp(self):
+        super().setUp()
         build_tree()
         try:
             os.remove(os.environ["BOREAS_CONFIG"])
         except FileNotFoundError:
             pass
         daemon.time.sleep = lambda s: None  # skip the waits
+
+
+class TestCardwireHermetic(Base):
+    def setUp(self):
+        super().setUp()
+        guard = patch.object(gpu.gpu_cardwire.subprocess, "run",
+                             side_effect=AssertionError("Unexpected host subprocess"))
+        self.run = guard.start()
+        self.addCleanup(guard.stop)
+
+    def test_firmware_state_does_not_probe_host_cardwire(self):
+        self.assertEqual(gpu.state()["backend"], "firmware")
+        self.assertFalse(gpu.gpu_cardwire.available())
+        self.run.assert_not_called()
+
+    def test_ebpf_state_does_not_probe_host_cardwire(self):
+        with patch.dict(os.environ, BOREAS_GPU_BACKEND="ebpf"), \
+                patch.object(gpu.gpu_engine, "get", return_value=Mock(
+                    request=Mock(return_value={"policy": "standard", "runtime_status": "active"}))):
+            self.assertEqual(gpu.state()["mode"], "standard")
+            self.assertFalse(gpu.gpu_cardwire.available())
+        self.run.assert_not_called()
 
 
 class TestFans(Base):

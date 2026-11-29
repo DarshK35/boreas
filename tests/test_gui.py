@@ -15,6 +15,10 @@ from PySide6.QtCore import QThreadPool, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget  # noqa: E402
 
 from boreas import i18n  # noqa: E402
+try:
+    from .test_gpu_engine import CardwireIsolation
+except ImportError:
+    from test_gpu_engine import CardwireIsolation
 from boreas.gui import app as A  # noqa: E402
 
 i18n.set_language("tr")  # tested with the Turkish texts, which tests the translation as well
@@ -23,7 +27,7 @@ qa = QApplication.instance() or QApplication(sys.argv)
 qa.setQuitOnLastWindowClosed(False)
 
 
-class TestWindow(unittest.TestCase):
+class TestWindow(CardwireIsolation):
     def test_close_hides_to_tray(self):
         w = A.MainWindow()
         w.show()
@@ -79,8 +83,9 @@ class FakeSettings:
 SPL = {"current": 55, "min": 30, "max": 130, "default": 120, "choices": None}
 
 
-class TestPanels(unittest.TestCase):
+class TestPanels(CardwireIsolation):
     def setUp(self):
+        super().setUp()
         self.w = A.MainWindow()
         self.w.busy = True
         self.w.status = {"mode": 0, "fan_curves": [], "attrs": {"ppt_pl1_spl": SPL},
@@ -581,7 +586,7 @@ class TestPanels(unittest.TestCase):
         self.assertEqual(actions, [("set_overdrive", {"value": 0})])
 
 
-class TestRightToLeft(unittest.TestCase):
+class TestRightToLeft(CardwireIsolation):
     def test_flow_layout_fills_from_the_right(self):
         from PySide6.QtCore import QRect, Qt
         from PySide6.QtWidgets import QPushButton
@@ -635,15 +640,16 @@ class TestRightToLeft(unittest.TestCase):
             i18n.set_language("tr")
 
 
-class TestIcon(unittest.TestCase):
+class TestIcon(CardwireIsolation):
     def test_icon_is_wind_glyph(self):
         self.assertEqual(len(A._wind_paths()), 3)
         self.assertEqual(len(A._wind_paths(simple=True)), 3)
         self.assertEqual(min(s.width() for s in A.tray_icon(A.ACCENT).availableSizes()), 16)
 
 
-class TestUpdateCheck(unittest.TestCase):
+class TestUpdateCheck(CardwireIsolation):
     def setUp(self):
+        super().setUp()
         self.w = A.MainWindow()
         self.w.settings = FakeSettings()
         self.calls = []
@@ -745,7 +751,7 @@ class TestUpdateCheck(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
-class TestPackagedCopy(unittest.TestCase):
+class TestPackagedCopy(CardwireIsolation):
     """A copy a package owns does not check for updates and does not offer the switch."""
 
     def has_switch(self, w):
@@ -775,7 +781,7 @@ class TestPackagedCopy(unittest.TestCase):
                 w.tray.hide()
 
 
-class TestSetupPrivilegeCall(unittest.TestCase):
+class TestSetupPrivilegeCall(CardwireIsolation):
     def test_enable_does_not_time_out_the_password_dialog(self):
         result = A.setup.subprocess.CompletedProcess([], 0, "", "")
         with patch.object(A.setup.shutil, "which", return_value="/usr/bin/pkexec"), \
@@ -785,10 +791,11 @@ class TestSetupPrivilegeCall(unittest.TestCase):
         self.assertNotIn("timeout", run.call_args.kwargs)
 
 
-class TestOfferSetup(unittest.TestCase):
+class TestOfferSetup(CardwireIsolation):
     """After a package install the window asks before it hands the hardware to Boreas."""
 
     def setUp(self):
+        super().setUp()
         self.w = A.MainWindow()
         self.w.settings = FakeSettings()
         self.w.busy = False
@@ -853,7 +860,7 @@ class TestOfferSetup(unittest.TestCase):
         w.hide()
 
 
-class TestHeldSelection(unittest.TestCase):
+class TestHeldSelection(CardwireIsolation):
     """A clicked choice does not jump back until the service has applied it and a fresh status arrives."""
 
     STATUS = {"mode": 0, "ac": True, "attrs": {}, "temps": {}, "fans": {}, "battery": {}, "kbd": {},
@@ -862,6 +869,7 @@ class TestHeldSelection(unittest.TestCase):
                         {"id": 1, "name": "Turbo", "base": 1, "builtin": True}]}
 
     def setUp(self):
+        super().setUp()
         self.w = A.MainWindow()
         self.w.status = dict(self.STATUS)
         self.w.busy = False
@@ -1056,13 +1064,184 @@ class TestHeldSelection(unittest.TestCase):
         self.assertIn("mode", w.hold)
 
 
-class TestAuraSecondColor(unittest.TestCase):
+class TestGpuBackendSelection(CardwireIsolation):
+    """The GPU engine selector follows availability and keeps pending choices selected."""
+
+    def setUp(self):
+        super().setUp()
+        self.jobs = []
+        runner = patch.object(A, "run_async", side_effect=lambda fn, cb=None: self.jobs.append((fn, cb)))
+        runner.start()
+        self.addCleanup(runner.stop)
+        self.w = A.MainWindow()
+        self.w.status = {**TestHeldSelection.STATUS, "gpu": {
+            "mode": "standard", "has_mux": True, "has_eco": True, "pending_reboot": False,
+            "backend": "firmware", "ebpf_available": False, "cardwire_available": False}}
+        self.w.busy = False
+        self.jobs.clear()
+        self.buttons = {b.property("key"): b for b in self.w.gpu_backend_seg.buttons()}
+
+    def tearDown(self):
+        self.w.timer.stop()
+        self.w.update_timer.stop()
+        self.w.quitting = True
+        self.w.tray.hide()
+        self.w.close()
+
+    def render_gpu(self, **changes):
+        self.w.status["gpu"].update(changes)
+        self.w.render()
+
+    def shown(self):
+        return {key for key, button in self.buttons.items() if not button.isHidden()}
+
+    def checked(self):
+        return {key for key, button in self.buttons.items() if button.isChecked()}
+
+    def test_firmware_only_hides_the_row_and_divider(self):
+        self.render_gpu()
+        self.assertEqual(self.shown(), {"firmware"})
+        self.assertEqual(self.checked(), {"firmware"})
+        self.assertTrue(self.w.gpu_backend_row.isHidden())
+        self.assertTrue(self.w.gpu_backend_div.isHidden())
+
+    def test_ebpf_available_shows_firmware_and_ebpf(self):
+        self.render_gpu(ebpf_available=True)
+        self.assertEqual(self.shown(), {"firmware", "ebpf"})
+        self.assertFalse(self.w.gpu_backend_row.isHidden())
+        self.assertFalse(self.w.gpu_backend_div.isHidden())
+
+    def test_cardwire_available_shows_firmware_and_cardwire(self):
+        self.render_gpu(cardwire_available=True)
+        self.assertEqual(self.shown(), {"firmware", "cardwire"})
+        self.assertFalse(self.w.gpu_backend_row.isHidden())
+        self.assertFalse(self.w.gpu_backend_div.isHidden())
+
+    def test_both_engines_available_shows_all_three(self):
+        self.render_gpu(ebpf_available=True, cardwire_available=True)
+        self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
+        self.render_gpu(ebpf_available=False, cardwire_available=False)
+        self.assertEqual(self.shown(), {"firmware"})
+        self.assertTrue(self.w.gpu_backend_row.isHidden())
+        self.assertTrue(self.w.gpu_backend_div.isHidden())
+
+    def test_current_engine_stays_visible_when_unavailable(self):
+        for backend in ("ebpf", "cardwire"):
+            with self.subTest(backend=backend):
+                self.render_gpu(backend=backend)
+                self.assertEqual(self.shown(), {"firmware", backend})
+                self.assertEqual(self.checked(), {backend})
+                self.assertFalse(self.w.gpu_backend_row.isHidden())
+                self.assertFalse(self.w.gpu_backend_div.isHidden())
+
+    def test_cardwire_selected_and_status_includes_engine_and_users(self):
+        engine = {"policy": "eco", "power_state": "D3cold", "runtime_status": "suspended",
+                  "cardwire_mode": 1, "users": ["systemd(1)", "steam(4000)"]}
+        self.render_gpu(backend="cardwire", engine=engine)
+        self.assertEqual(self.checked(), {"cardwire"})
+        self.assertEqual(self.w.gpu_label.text(), "cardwire · eco · D3cold / suspended · 1 süreç dGPU'yu kullanıyor")
+        self.assertEqual(self.w.gpu_label.toolTip(), "systemd(1), steam(4000)")
+        engine["users"] = []
+        self.w.render()
+        self.assertEqual(self.w.gpu_label.text(), "cardwire · eco · D3cold / suspended")
+        self.assertEqual(self.w.gpu_label.toolTip(), "")
+
+    def test_click_cardwire_sends_backend_command(self):
+        self.render_gpu(cardwire_available=True)
+        self.buttons["cardwire"].click()
+        self.assertEqual(self.checked(), {"cardwire"})
+        self.assertEqual(self.w.hold["gpu_backend"][0], "cardwire")
+        self.assertEqual(len(self.jobs), 1)
+        with patch.object(A, "call", return_value={}) as call:
+            self.jobs[0][0]()
+        call.assert_called_once_with("set_gpu_backend", timeout=90, backend="cardwire")
+
+    def test_click_selected_backend_sends_no_request(self):
+        for backend in ("firmware", "ebpf", "cardwire"):
+            with self.subTest(backend=backend):
+                self.render_gpu(backend=backend, ebpf_available=True, cardwire_available=True)
+                self.buttons[backend].click()
+                self.assertEqual(self.checked(), {backend})
+                self.assertEqual(self.jobs, [])
+                self.assertEqual(self.w.hold, {})
+
+    def test_pending_selection_survives_stale_status_and_ignores_repeat_click(self):
+        self.render_gpu(cardwire_available=True)
+        self.buttons["cardwire"].click()
+        self.w.render()  # the service still reports firmware
+        self.assertEqual(self.checked(), {"cardwire"})
+        self.buttons["cardwire"].click()
+        self.assertEqual(len(self.jobs), 1)
+        self.jobs.pop(0)[1]({})  # the action completed; a fresh status is requested
+        self.w.render()
+        self.assertEqual(self.checked(), {"cardwire"})
+        fresh = {**self.w.status, "gpu": {**self.w.status["gpu"], "backend": "cardwire"}}
+        self.jobs.pop(0)[1](fresh)
+        self.assertEqual(self.checked(), {"cardwire"})
+        self.assertEqual(self.w.hold, {})
+
+    def test_failed_backend_action_releases_selection_to_reported_state(self):
+        self.render_gpu(cardwire_available=True)
+        self.buttons["cardwire"].click()
+        self.jobs.pop(0)[1](A.DaemonError("cardwire is not running: install it and enable cardwired.service"))
+        self.jobs.pop(0)[1](dict(self.w.status))  # firmware is still active
+        self.assertEqual(self.checked(), {"firmware"})
+        self.assertEqual(self.w.hold, {})
+
+    def test_firmware_and_ebpf_clicks_send_their_backend_keys(self):
+        for backend in ("firmware", "ebpf"):
+            with self.subTest(backend=backend):
+                self.w.hold.clear()
+                self.jobs.clear()
+                self.render_gpu(backend="cardwire", ebpf_available=True, cardwire_available=True)
+                self.buttons[backend].click()
+                self.assertEqual(self.checked(), {backend})
+                self.assertEqual(len(self.jobs), 1)
+                with patch.object(A, "call", return_value={}) as call:
+                    self.jobs[0][0]()
+                call.assert_called_once_with("set_gpu_backend", timeout=90, backend=backend)
+
+    def test_missing_cardwire_availability_is_treated_as_false(self):
+        del self.w.status["gpu"]["cardwire_available"]
+        self.render_gpu(ebpf_available=True)
+        self.assertEqual(self.shown(), {"firmware", "ebpf"})
+        self.assertFalse(self.w.gpu_backend_row.isHidden())
+        self.render_gpu(backend="cardwire")
+        self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
+        self.assertEqual(self.checked(), {"cardwire"})
+
+    def test_rtd3_status_is_only_shown_for_ebpf(self):
+        engine = {"policy": "standard", "power_state": "D0", "runtime_status": "active",
+                  "rtd3_status": "Runtime D3 status: Not supported"}
+        self.render_gpu(backend="ebpf", engine=engine)
+        self.assertEqual(self.w.gpu_label.text(),
+                         "eBPF · standard · D0 / active · RTD3: Runtime D3 status: Not supported")
+        self.render_gpu(backend="cardwire")
+        self.assertEqual(self.w.gpu_label.text(), "cardwire · standard · D0 / active")
+
+    def test_cardwire_backend_error_is_translated(self):
+        self.render_gpu(backend="cardwire",
+                        backend_error="cardwire is not running: install it and enable cardwired.service")
+        self.assertEqual(self.w.gpu_label.text(), "cardwire çalışmıyor: kurun ve cardwired.service'i etkinleştirin")
+
+    def test_labels_and_tooltips_are_localized(self):
+        self.assertEqual([b.text() for b in self.w.gpu_backend_seg.buttons()], ["Firmware", "eBPF", "cardwire"])
+        self.assertEqual(self.w.gpu_backend_row.layout().itemAt(0).widget().text(), "GPU motoru · Deneysel")
+        self.assertEqual(self.buttons["firmware"].toolTip(),
+                         "Laptop firmware'i üzerinden Eco; yeniden başlatma gerekir")
+        self.assertEqual(self.buttons["ebpf"].toolTip(), "Boreas'ın dahili motoru: yeniden başlatmadan Eco")
+        self.assertEqual(self.buttons["cardwire"].toolTip(),
+                         "Kurulu cardwire servisini kullanır: yeniden başlatmadan Eco")
+
+
+class TestAuraSecondColor(CardwireIsolation):
     """The second color button belongs to the effects that fade between two colors."""
 
     STATUS = {**TestHeldSelection.STATUS, "aura_device": True,
               "aura": {"mode": "static", "color": [255, 0, 0], "color2": None, "speed": "normal"}}
 
     def setUp(self):
+        super().setUp()
         self.w = A.MainWindow()
         self.w.settings = FakeSettings()
         self.w.color2 = None             # whatever this machine has saved does not reach the test
@@ -1123,13 +1302,14 @@ class TestAuraSecondColor(unittest.TestCase):
         self.assertIn("#00ff00", w.aura_color2.styleSheet())
 
 
-class TestAuraZonesAndFollowModes(unittest.TestCase):
+class TestAuraZonesAndFollowModes(CardwireIsolation):
     """Zone colors on four-zone keyboards; heatmap, GPU mode and battery need no color button."""
 
     MODES = ["static", "zones", "breathe", "cycle", "rainbow", "strobe", "heatmap", "gpu", "battery"]
     STATUS = {**TestAuraSecondColor.STATUS, "aura_modes": MODES}
 
     def setUp(self):
+        super().setUp()
         self.w = A.MainWindow()
         self.w.settings = FakeSettings()
         self.w.zone_colors = [A.QColor("#ff0000") for _ in range(4)]
@@ -1209,8 +1389,9 @@ def screen_job_inline(fn, cb=None):
         cb(fn())
 
 
-class TestScreenRetry(unittest.TestCase):
+class TestScreenRetry(CardwireIsolation):
     def setUp(self):
+        super().setUp()
         patcher = patch.object(A, "run_async", screen_job_inline)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1239,7 +1420,7 @@ class TestScreenRetry(unittest.TestCase):
             w.tray.hide()
 
 
-class TestScreenOffTheUiThread(unittest.TestCase):
+class TestScreenOffTheUiThread(CardwireIsolation):
     def test_kscreen_is_read_in_the_background_and_the_row_built_on_the_ui_thread(self):
         import threading
         info = {"name": "eDP-1", "current": 240, "rates": {60: 1, 240: 2}}
@@ -1266,7 +1447,7 @@ class TestScreenOffTheUiThread(unittest.TestCase):
                 w.tray.hide()
 
 
-class TestScreenAfterStatus(unittest.TestCase):
+class TestScreenAfterStatus(CardwireIsolation):
     def test_auto_rate_is_applied_when_the_display_answers_after_the_first_status(self):
         info = {"name": "eDP-1", "current": 60, "rates": {60: 1, 240: 2}}
         jobs = []
@@ -1288,7 +1469,7 @@ class TestScreenAfterStatus(unittest.TestCase):
                 w.tray.hide()
 
 
-class TestScreenJson(unittest.TestCase):
+class TestScreenJson(CardwireIsolation):
     """kscreen-doctor output that does not look as expected means no display row, not a crash."""
 
     def internal_for(self, stdout):
@@ -1320,7 +1501,7 @@ class TestScreenJson(unittest.TestCase):
                          {"name": "eDP-1", "current": 240, "rates": {60: "1", 240: "2"}})
 
 
-class TestScreenRate(unittest.TestCase):
+class TestScreenRate(CardwireIsolation):
     def test_current_rate_selected_on_first_start(self):
         info = {"name": "eDP-1", "current": 240, "rates": {60: 1, 240: 2}}
         with patch.object(A.screen, "internal", lambda: info), patch.object(A, "run_async", screen_job_inline):
@@ -1334,8 +1515,9 @@ class TestScreenRate(unittest.TestCase):
         w.tray.hide()
 
 
-class TestRefreshAndErrors(unittest.TestCase):
+class TestRefreshAndErrors(CardwireIsolation):
     def setUp(self):
+        super().setUp()
         self.w = A.MainWindow()
         self.w.busy = True
         self.jobs = []

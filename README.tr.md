@@ -300,8 +300,8 @@ ilk denemesini bekliyor. Sizde varsa deneyin ve
 seçmek engeli yeniden başlatmadan kaldırır.
 
 Yardımcı programı kurulum betiği yerleştirir
-([Kurulum](#kurulum) bölümüne bakın); **GPU modu** kartındaki **eBPF motoru (yeniden başlatmadan Eco) ·
-Deneysel** anahtarıyla ya da şu komutla açana kadar kapalı kalır:
+([Kurulum](#kurulum) bölümüne bakın); **GPU modu** kartının **GPU motoru** satırından **eBPF**'yi
+seçene ya da şu komutu çalıştırana kadar kapalı kalır:
 
 ```bash
 boreasctl gpu-backend ebpf       # eBPF GPU engellemesini aç
@@ -311,6 +311,36 @@ boreasctl gpu-backend firmware   # varsayılan ASUS firmware arka ucuna dön
 Erişimi engellemek GPU'nun uyuduğunu göstermez ve bu bir güç tasarrufu iddiası değildir: G713PV'de GPU
 bir çekirdekle D3cold'a indi, bir başkasıyla uyanık kaldı. Derleme, yamalı yardımcıyı güncellemelerde
 koruma, sınırlar ve test kaydı [docs/gpu-engine.md](docs/gpu-engine.md) dosyasında.
+
+### cardwire (D-Bus)
+
+Üçüncü arka uç, sistemde kurulu `cardwired` servisiyle sistem D-Bus'ı üzerinden konuşur; cardwire
+kodunu içermez veya kütüphane olarak kullanmaz. Varsayılan firmware'dir; Boreas'ın kendi eBPF yardımcısı da kullanılabilir.
+
+`cardwire` paketini ayrıca kurun: CachyOS paketlerinden veya AUR'dan, Fedora'da Terra'dan. CachyOS'ta:
+
+```bash
+sudo pacman -S cardwire
+sudo systemctl enable --now cardwired
+```
+
+Boreas `cardwired` servisini kurmaz, maskelemez veya başlatmaz. **GPU modu** kartının **GPU motoru**
+satırında **Firmware / eBPF / cardwire** seçenekleri bulunur. cardwire seçeneği servis çalışırken ve
+erişilebilirken görünür; önceden seçilmişse servis durduğunda da görünür kalır. Buradan seçin ya da çalıştırın:
+
+```bash
+boreasctl gpu-backend cardwire
+```
+
+Seçim `/etc/boreas/config.json` dosyasına kaydedilir. Eco, cardwire'da Integrated; Standart, Hybrid
+moduna karşılık gelir. Optimized için Boreas prizde Hybrid, pilde Integrated seçer. cardwire'ın kendi
+pil ve harici ekran durumuna göre otomatik geçiş ayarlarını kapalı tutun; ikisi de varsayılan olarak kapalıdır.
+Ultimate yine firmware MUX yolunu kullanır ve yeniden başlatma ister. Bu arka uçta `nvidia-powerd` servisini
+cardwire yönetir; Boreas ona dokunmaz.
+
+cardwire 0.12.3 ile ROG Strix G713PV'de denendi: Eco, Standart, pilde Optimized geçişi, arka uçtan çıkış ve Eco'dayken yeniden başlatma çalışıyor. Mod değişiklikleri,
+eBPF veya firmware'e dönüş, açılış, kapanış, sınırlar ve test durumunun tamamı
+[docs/gpu-engine.md](docs/gpu-engine.md#cardwire-backend-d-bus) dosyasında.
 
 ## Geliştirme
 

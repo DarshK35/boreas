@@ -23,7 +23,7 @@ import re
 import subprocess
 import time
 
-from . import hw, gpu_engine
+from . import hw, gpu_engine, gpu_cardwire
 
 ECO, STANDARD, ULTIMATE, OPTIMIZED = "eco", "standard", "ultimate", "optimized"
 NV_MODULES = ("nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia")
@@ -81,20 +81,20 @@ def state() -> dict:
     pending = hw.read_int(hw.ARMOURY + "/pending_reboot")
     if pending is None:
         pending = hw.read_int(hw.ARMOURY + "/pending_reboot/current_value")
-    # The eBPF helper starts with an NVIDIA offload GPU (or a Radeon one when it advertises
-    # "amd"), and in its Eco the device's sysfs files are hidden from us, so the PCI check below
-    # would read nothing.
+    # Both engines can hide the dGPU's sysfs files in Eco. Selection itself keeps Eco
+    # available, while the embedded helper's availability remains a separate probe.
     capable = gpu_engine.selected() or eco_capable(eco_v)
-    ebpf = capable or amd_ebpf_supported()
+    ebpf = gpu_engine.backend() == "ebpf" or eco_capable(eco_v) or amd_ebpf_supported()
     return {
         "mode": mode,
         "mux": mux_v,
         "dgpu_disable": eco_v,
         "has_mux": mux is not None,
-        # the eBPF Eco never writes dgpu_disable, so it does not need the attribute
+        # Engine Eco never writes dgpu_disable, so it does not need the attribute.
         "has_eco": capable and (eco is not None or gpu_engine.selected()),
         "ebpf_available": ebpf and os.path.isfile(gpu_engine.helper_path()),
-        "backend": "ebpf" if gpu_engine.selected() else "firmware",
+        "cardwire_available": gpu_cardwire.available() if supported() else False,
+        "backend": gpu_engine.backend(),
         "backend_error": engine_error,
         "engine": engine,
         "pending_reboot": bool(pending),
@@ -307,8 +307,8 @@ def eco_capable(dgpu_disable: int | None) -> bool:
 
 def eco_refusal(st: dict) -> str | None:
     """Why Eco and Optimized cannot be chosen in this state() (None: they can)."""
-    if st.get("has_eco") or st.get("backend") == "ebpf":
-        return None  # the eBPF helper has its own Eco (NVIDIA, or a Radeon it advertises "amd" for)
+    if st.get("has_eco") or st.get("backend") in ("ebpf", "cardwire"):
+        return None  # Each engine applies its own Eco policy.
     if st.get("ebpf_available") and amd_offload_present():
         return NEEDS_EBPF  # firmware Eco would write dgpu_disable=1 with amdgpu bound; the helper can
     return NEEDS_NVIDIA if st.get("dgpu_disable") is not None else NO_ECO
@@ -352,20 +352,25 @@ def _fuser_pids(nodes: list[str]) -> set[str] | None:
     return set(r.stdout.split())
 
 
-def _proc_pids(nodes: list[str]) -> set[str]:
+def _proc_pids(nodes: list[str], budget: float | None = None) -> set[str]:
     """Fallback without fuser (psmisc): looks at the /proc/PID/fd links."""
     wanted = set(nodes)
+    deadline = time.monotonic() + budget if budget is not None else float("inf")
     try:
         pids = [p for p in os.listdir(PROC) if p.isdigit()]
     except OSError:
         return set()
     out = set()
     for pid in pids:
+        if time.monotonic() >= deadline:
+            break
         try:
             fds = os.listdir(f"{PROC}/{pid}/fd")
         except OSError:  # the process exited or access was denied
             continue
         for fd in fds:
+            if time.monotonic() >= deadline:
+                return out
             try:
                 target = os.readlink(f"{PROC}/{pid}/fd/{fd}")
             except OSError:

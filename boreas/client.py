@@ -45,7 +45,7 @@ USAGE = """usage: boreasctl COMMAND
   status                  status (JSON)
   mode silent|balanced|turbo|next|prev|<id>
   gpu eco|standard|optimized|ultimate
-  gpu-backend firmware|ebpf
+  gpu-backend firmware|ebpf|cardwire
   charge 40..100          charge limit
   kbd 0..3                keyboard backlight
   cputemp 75..95|default  CPU temperature target of the active mode

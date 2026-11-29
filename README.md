@@ -302,7 +302,7 @@ is waiting for its first run on a laptop with a Radeon dGPU. If you have one, tr
 Standard removes the block again, without a reboot.
 
 The installer puts the helper in place (see [Install](#install)); it stays off
-until you switch it on with **eBPF engine (no-reboot Eco) · Experimental** in the **GPU mode** card or:
+until you select **eBPF** in the **GPU engine** row of the **GPU mode** card or:
 
 ```bash
 boreasctl gpu-backend ebpf       # enable eBPF GPU blocking
@@ -312,6 +312,35 @@ boreasctl gpu-backend firmware   # return to the default ASUS firmware backend
 Blocking access does not prove the GPU is asleep, and this is not a power-saving claim: on the G713PV
 the GPU reached D3cold with one kernel and stayed awake with another. Building it, keeping a patched
 helper across upgrades, the limits and the test record are in [docs/gpu-engine.md](docs/gpu-engine.md).
+
+### cardwire (D-Bus)
+
+A third backend uses the installed `cardwired` service over system D-Bus, without embedding or
+linking cardwire code. Firmware remains the default; Boreas's built-in eBPF helper remains available.
+
+Install `cardwire` separately: CachyOS packages or the AUR, or Terra on Fedora. On CachyOS:
+
+```bash
+sudo pacman -S cardwire
+sudo systemctl enable --now cardwired
+```
+
+Boreas does not install, mask or start `cardwired`. In the **GPU mode** card, the **GPU engine** row
+offers **Firmware / eBPF / cardwire**. The cardwire choice appears when the service is running and
+accessible; an existing selection stays visible if the service stops. Select it there, or run:
+
+```bash
+boreasctl gpu-backend cardwire
+```
+
+The choice is saved in `/etc/boreas/config.json`. Eco maps to cardwire Integrated, Standard to Hybrid.
+For Optimized, Boreas selects Hybrid on AC and Integrated on battery. Keep cardwire's own automatic
+battery and external-display switching off; both are off by default. Ultimate still uses the firmware
+MUX path and requires a reboot. cardwire manages `nvidia-powerd` for this backend; Boreas leaves it alone.
+
+Tested with cardwire 0.12.3 on a ROG Strix G713PV: Eco, Standard, Optimized switching on battery, leaving the backend and a reboot in Eco work. Mode changes,
+switching back to eBPF or firmware, startup, shutdown, limits and the full test status are in
+[docs/gpu-engine.md](docs/gpu-engine.md#cardwire-backend-d-bus).
 
 ## Development
 

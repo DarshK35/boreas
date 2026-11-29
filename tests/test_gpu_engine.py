@@ -6,10 +6,35 @@ from unittest.mock import Mock, patch
 import os as _os  # noqa: E402
 import sys as _sys  # noqa: E402
 _sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), ".."))  # run from tests/ too
-from boreas import gpu, gpu_engine, hw
+from boreas import gpu, gpu_cardwire, gpu_engine, hw
 
 
-class RoutingTests(unittest.TestCase):
+class CardwireIsolation(unittest.TestCase):
+    """Default to an absent cardwire installation, independently for every test."""
+    def setUp(self):
+        super().setUp()
+        original_run = gpu_cardwire.subprocess.run
+        def run(args, *pos, **kwargs):
+            if isinstance(args, (list, tuple)) and args:
+                if args[0] == "systemctl":
+                    return gpu_cardwire.subprocess.CompletedProcess(args, 4, "", "Test service is not installed")
+                if args[0] == "busctl":
+                    raise AssertionError("Unmocked cardwire D-Bus call")
+            return original_run(args, *pos, **kwargs)
+        subprocess_patch = patch.object(gpu_cardwire.subprocess, "run", side_effect=run)
+        subprocess_patch.start()
+        self.addCleanup(subprocess_patch.stop)
+        for obj, name, value in ((gpu_cardwire, "installed", lambda: False),
+                                  (gpu_cardwire, "_available_cache", (float("-inf"), False)),
+                                  (gpu_cardwire, "_read_failure", (float("-inf"), None)),
+                                  (gpu_engine, "_instance", None),
+                                  (gpu_engine, "_config_backend", "firmware")):
+            patcher = patch.object(obj, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+
+class RoutingTests(CardwireIsolation):
     def test_ebpf_never_uses_firmware_even_on_failure(self):
         backend = Mock()
         backend.set_eco.side_effect = OSError("engine failed")
@@ -89,7 +114,7 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)  # only the is-active check, no start on rollback
         self.assertFalse(engine.powerd_stopped)
 
-class TransportTests(unittest.TestCase):
+class TransportTests(CardwireIsolation):
     def helper(self, script):
         import subprocess
         import sys
@@ -147,7 +172,7 @@ class TransportTests(unittest.TestCase):
             engine.request("eco")
         self.assertIsNone(engine.process.poll())
 
-class ServiceRollbackTests(unittest.TestCase):
+class ServiceRollbackTests(CardwireIsolation):
     def test_start_limit_is_reset_and_retried_once(self):
         engine = gpu_engine.Engine()
         engine.powerd_stopped = True
@@ -261,8 +286,9 @@ class ServiceRollbackTests(unittest.TestCase):
             self.assertFalse(engine.powerd_stopped)
         engine.process = None
 
-class BackendSwitchTests(unittest.TestCase):
+class BackendSwitchTests(CardwireIsolation):
     def setUp(self):
+        super().setUp()
         import tempfile
         import threading
         from boreas import config, daemon
@@ -362,7 +388,7 @@ class BackendSwitchTests(unittest.TestCase):
         self.d.apply_gpu_target.assert_called_with("eco", explicit=True)
 
 
-class ResetTests(unittest.TestCase):
+class ResetTests(CardwireIsolation):
     def tearDown(self):
         if gpu_engine._instance is not None:
             gpu_engine._instance.powerd_stopped = False  # atexit must not touch real services
@@ -425,7 +451,7 @@ class ResetTests(unittest.TestCase):
         self.assertIsNone(gpu_engine._instance)
 
 
-class CompatibilityTests(unittest.TestCase):
+class CompatibilityTests(CardwireIsolation):
     def test_local_helper_takes_priority_even_if_broken(self):
         with patch.object(gpu_engine.os.path, "lexists", return_value=True):
             self.assertEqual(gpu_engine.helper_path(), gpu_engine.LOCAL_HELPER)
@@ -470,9 +496,10 @@ class CompatibilityTests(unittest.TestCase):
             close.assert_called_once_with(strict=True)
 
 
-class FaultRecoveryTests(unittest.TestCase):
+class FaultRecoveryTests(CardwireIsolation):
     """An explicit GPU mode request replaces a faulted helper; periodic paths never do."""
     def setUp(self):
+        super().setUp()
         import tempfile
         import threading
         from boreas import config, daemon

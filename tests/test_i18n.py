@@ -166,16 +166,102 @@ class TestLookup(unittest.TestCase):
         with open(os.path.join(ROOT, "boreas/gpu_engine.py"), encoding="utf-8") as fh:
             raised = re.findall(r'raise OSError\("([^"]+)"\)', fh.read())
         shown = [t for t in raised if not t.startswith(("Boreas GPU engine response", "Could not reset", "Could not restore nvidia-powerd after"))]
+        def message(node):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return [node.value]
+            if isinstance(node, ast.IfExp):
+                return message(node.body) + message(node.orelse)
+            if isinstance(node, ast.JoinedStr):
+                return ["".join(v.value if isinstance(v, ast.Constant) else "x1" for v in node.values)]
+            return []
+        with open(os.path.join(ROOT, "boreas/gpu_cardwire.py"), encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and getattr(node.func, "id", None) in ("OSError", "ValueError")
+                    and node.args):
+                shown += message(node.args[0])
         shown += ["Leave Ultimate and reboot before selecting the eBPF engine", "GPU switching is not supported on this device",
                   "The eBPF engine needs an NVIDIA dGPU", "Eco and Optimized need an NVIDIA dGPU",
                   "Eco and Optimized are not supported on this device",
                   "Eco and Optimized are offered here only through the eBPF engine",
                   "Backend transition could not be applied immediately", "No such fan: turbine", "Invalid value for ppt"]
         self.assertGreaterEqual(len(shown), 14)
-        for lang in ("tr", "ar", "ja"):
+        for lang in ORDER:
             i18n.set_language(lang)
             for text in shown:
                 self.assertNotEqual(i18n.tr_msg(text), text, f"{lang}: {text}")
+
+    def test_cardwire_transition_guidance_and_nested_errors_are_translated(self):
+        stop = "Stop cardwired first (sudo systemctl disable --now cardwired), then select the eBPF engine"
+        suffix = "; to return to the eBPF engine stop cardwired first"
+        error = "cardwire D-Bus request failed: Invalid cardwire D-Bus response"
+        for lang in ORDER:
+            i18n.set_language(lang)
+            self.assertNotEqual(i18n.tr_msg(stop), stop)
+            for text in ("Backend rollback failed: " + error + suffix,
+                         error + "; rollback failed: " + error + suffix,
+                         "Could not change the GPU mode: " + error):
+                translated = i18n.tr_msg(text)
+                self.assertNotEqual(translated, text)
+                self.assertNotIn("cardwire D-Bus request failed", translated)
+                self.assertNotIn("Invalid cardwire D-Bus response", translated)
+                self.assertNotIn("to return to the eBPF engine stop cardwired first", translated)
+
+    def test_cardwire_backend_errors_are_translated_in_every_language(self):
+        shown = ["GPU backend must be 'firmware', 'ebpf' or 'cardwire'",
+                 "cardwire is not running: install it and enable cardwired.service",
+                 "cardwire does not offer Integrated mode on this device",
+                 "Leave firmware Eco and reboot before selecting cardwire",
+                 "Leave Ultimate and reboot before selecting cardwire"]
+        for lang in ORDER:
+            i18n.set_language(lang)
+            for text in shown:
+                with self.subTest(lang=lang, text=text):
+                    self.assertIn(text, MESSAGES)
+                    translated = MESSAGES[text][lang]
+                    self.assertTrue(translated.strip())
+                    self.assertNotEqual(translated, text)
+                    self.assertEqual(i18n.tr_msg(text), translated)
+                    self.assertEqual(i18n.tr_msg("Could not change the GPU mode: " + text),
+                                     i18n._("Could not change the GPU mode: {error}").format(error=translated))
+
+    def test_cardwire_saved_mode_and_startup_guidance_in_all_languages(self):
+        shown = ["cardwired is starting; try again in a few seconds",
+                 "cardwire will block the dGPU again at its next start: start cardwired so Boreas can switch it to Hybrid, or disable it (sudo systemctl disable cardwired)",
+                 "Choose Standard in Boreas first, then stop cardwired (sudo systemctl disable --now cardwired) and select the eBPF engine"]
+        source = ""
+        for path in ("boreas/gpu_cardwire.py", "boreas/daemon.py"):
+            with open(os.path.join(ROOT, path), encoding="utf-8") as stream:
+                source += stream.read()
+        for text in shown:
+            self.assertIn(text, source)
+            self.assertIn(text, MESSAGES)
+            for lang in ORDER:
+                i18n.set_language(lang)
+                translated = MESSAGES[text][lang]
+                self.assertNotEqual(translated, text, f"{lang}: {text}")
+                self.assertEqual(i18n.tr_msg(text), translated)
+                self.assertEqual(i18n.tr_msg("Could not change the GPU mode: " + text),
+                                 i18n._("Could not change the GPU mode: {error}").format(error=translated))
+
+    def test_cardwire_subprocess_messages_in_all_languages(self):
+        shown = ('cardwire did not answer in time', 'busctl not found')
+        with open(os.path.join(ROOT, 'boreas/gpu_cardwire.py'), encoding='utf-8') as stream:
+            source = stream.read()
+        for text in shown:
+            self.assertIn(text, source)
+            self.assertIn(text, MESSAGES)
+            self.assertEqual(set(MESSAGES[text]), set(ORDER))
+            for lang in ORDER:
+                with self.subTest(text=text, lang=lang):
+                    i18n.set_language(lang)
+                    translated = MESSAGES[text][lang]
+                    self.assertTrue(translated.strip())
+                    self.assertNotEqual(translated, text)
+                    self.assertEqual(i18n.tr_msg(text), translated)
+                    for prefix in ('cardwire D-Bus request failed: ', 'Could not change the GPU mode: '):
+                        self.assertEqual(i18n.tr_msg(prefix + text),
+                                         i18n._(prefix + '{error}').format(error=translated))
 
     def test_mode_names(self):
         i18n.set_language("es")

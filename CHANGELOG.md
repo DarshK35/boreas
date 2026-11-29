@@ -3,6 +3,10 @@
 Boreas shows these notes from the **Release notes** link when a new version is available.
 Newest version first.
 
+## Unreleased
+
+- **A cardwire GPU backend over system D-Bus.** Select Firmware / eBPF / cardwire in the GPU engine row, or use `boreasctl gpu-backend cardwire` to use an installed, running `cardwired` service. Eco maps to Integrated, Standard to Hybrid, and Boreas handles AC/battery switching for Optimized. Firmware remains the default and the embedded eBPF helper remains available. Tested with cardwire 0.12.3 on a ROG Strix G713PV (Eco, Standard, Optimized on battery, Smart to Eco, leaving the backend, a reboot in Eco). Setup, transitions and limits are in docs/gpu-engine.md
+
 ## 0.1.12
 
 - **Eco and Optimized with a Radeon dGPU, through the eBPF engine (experimental).** On a laptop with a Radeon dGPU next to the processor's integrated GPU, switch on **eBPF engine (no-reboot Eco)** in the GPU mode card and Eco and Optimized appear; Standard removes the block again, without a reboot. The helper tells the two AMD GPUs apart by itself and refuses any layout it is not sure about. It is tested on an NVIDIA laptop and by unit tests, and is waiting for its first run on a Radeon one: if you have such a laptop, try it and open an issue with what you saw. Nothing changes on NVIDIA laptops. How it works and what is still open are in docs/gpu-engine.md

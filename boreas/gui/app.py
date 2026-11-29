@@ -298,12 +298,17 @@ class MainWindow(QWidget):
         lay.addWidget(row(_("Mode"), self.gpu_seg, height=SEG_ROW))
         self.gpu_label = hint()
         lay.addWidget(self.gpu_label)
-        self.gpu_ebpf_div = hline()
-        lay.addWidget(self.gpu_ebpf_div)
-        self.gpu_ebpf = Switch()
-        self.gpu_ebpf.clicked.connect(self.set_gpu_backend)
-        self.gpu_ebpf_row = row(_("eBPF engine (no-reboot Eco)") + " · " + _("Experimental"), self.gpu_ebpf, height=56)
-        lay.addWidget(self.gpu_ebpf_row)
+        self.gpu_backend_div = hline()
+        lay.addWidget(self.gpu_backend_div)
+        self.gpu_backend_seg = Segmented(self.set_gpu_backend)
+        for key, label, tooltip in (
+                ("firmware", _("Firmware"), _("Eco through the laptop firmware; needs a reboot")),
+                ("ebpf", "eBPF", _("Boreas's built-in engine: Eco without a reboot")),
+                ("cardwire", "cardwire", _("Uses the installed cardwire service: Eco without a reboot"))):
+            self.gpu_backend_seg.add(key, label).setToolTip(tooltip)
+        self.gpu_backend_row = row(_("GPU engine") + " · " + _("Experimental"),
+                                   self.gpu_backend_seg, height=SEG_ROW)
+        lay.addWidget(self.gpu_backend_row)
         self.gpu_card = card_
         cl.addWidget(card_)
 
@@ -808,13 +813,15 @@ class MainWindow(QWidget):
                 text += " · " + _("waiting for a reboot")
             elif target == "eco" and active != "eco":
                 text += " · " + _("dGPU in use, will be applied on the next boot")
-            if g.get("backend") == "ebpf":
+            backend = g.get("backend")
+            if backend in ("ebpf", "cardwire"):
                 engine = g.get("engine") or {}
-                text = tr_msg(g.get("backend_error") or "") or ("eBPF · " + str(engine.get("policy", "?"))
+                name = "eBPF" if backend == "ebpf" else "cardwire"
+                text = tr_msg(g.get("backend_error") or "") or (name + " · " + str(engine.get("policy", "?"))
                     + " · " + str(engine.get("power_state") or "?")
                     + " / " + str(engine.get("runtime_status") or "?"))
                 rtd3 = engine.get("rtd3_status")
-                if rtd3 and any(word in rtd3.lower() for word in ("disabled", "not supported")):
+                if backend == "ebpf" and rtd3 and any(word in rtd3.lower() for word in ("disabled", "not supported")):
                     text += " · RTD3: " + rtd3
                 summary, tip = gpu_users_summary(engine.get("users") or [])
                 if summary:
@@ -822,10 +829,15 @@ class MainWindow(QWidget):
             self.gpu_label.setText(text)
             self.gpu_label.setToolTip(tip)
             self.gpu_info.setText(f"GPU {t['gpu']}°" if "gpu" in t else (g.get("dgpu_runtime") or ""))
-            ebpf_avail = bool(g.get("ebpf_available") or g.get("backend") == "ebpf")
-            self.gpu_ebpf_div.setVisible(ebpf_avail)
-            self.gpu_ebpf_row.setVisible(ebpf_avail)
-            self.gpu_ebpf.setChecked(self._held("gpu_backend", g.get("backend")) == "ebpf")
+            visible = 0
+            for b in self.gpu_backend_seg.buttons():
+                key = b.property("key")
+                offered = key == "firmware" or bool(g.get(f"{key}_available") or backend == key)
+                b.setVisible(offered)
+                visible += offered
+            self.gpu_backend_div.setVisible(visible > 1)
+            self.gpu_backend_row.setVisible(visible > 1)
+            self.gpu_backend_seg.set_checked(self._held("gpu_backend", backend))
 
         od = s["attrs"].get("panel_overdrive")
         self.overdrive_row.setVisible(od is not None)
@@ -1021,8 +1033,9 @@ class MainWindow(QWidget):
                       "this usually happens at reboot."))
         self.action("set_gpu", after=after, hold=("gpu", target), target=target)
 
-    def set_gpu_backend(self):
-        backend = "ebpf" if self.gpu_ebpf.isChecked() else "firmware"
+    def set_gpu_backend(self, backend):
+        if backend == self._held("gpu_backend", (self.status.get("gpu") or {}).get("backend")):
+            return
         self.action("set_gpu_backend", hold=("gpu_backend", backend), backend=backend)
 
     def set_overdrive(self):

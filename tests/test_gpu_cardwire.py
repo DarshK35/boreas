@@ -36,15 +36,43 @@ class Bus:
         self.calls = []
         self.power_failures = {}
         self.error = None
+        self.modes_error = None
+        self.modes_json = None
         self.active = True
         self.active_state = "inactive"
         self.unit_file_state = "disabled"
         self.sub_state = "dead"
         self.ignore_write = False
+        self.service_failure = None
+        self.service_no_effect = False
+        self.service_error_after_change = False
+        self.never_answers = False
 
     def run(self, args, **kwargs):
         self.calls.append((args, kwargs))
         if args[0] == "systemctl":
+            if (len(args) in (3, 4) and args[-1] == "cardwired.service"
+                    and args[1] in ("enable", "disable", "start", "stop")
+                    and (len(args) == 3 or (args[2] == "--now" and args[1] in ("enable", "disable")))):
+                failure, self.service_failure = self.service_failure, None
+                if failure and not self.service_error_after_change:
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return subprocess.CompletedProcess(args, 1, "", failure)
+                if not self.service_no_effect:
+                    if args[1] in ("enable", "disable"):
+                        self.unit_file_state = "enabled" if args[1] == "enable" else "disabled"
+                    if args[1] in ("start", "stop") or "--now" in args:
+                        self.active = args[1] in ("enable", "start")
+                    self.active_state = "active" if self.active else "inactive"
+                    self.sub_state = "running" if self.active else "dead"
+                    self.owner = self.active
+                self.service_no_effect = False
+                if failure:
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return subprocess.CompletedProcess(args, 1, "", failure)
+                return subprocess.CompletedProcess(args, 0, "", "")
             if args == ["systemctl", "show", "-p", "ActiveState,UnitFileState", "-p", "SubState", "cardwired.service"]:
                 return subprocess.CompletedProcess(args, 0,
                     f"ActiveState={self.active_state}\nUnitFileState={self.unit_file_state}\nSubState={self.sub_state}\n", "")
@@ -53,6 +81,8 @@ class Bus:
             return subprocess.CompletedProcess(args, 0 if self.active else 3, "", "")
         if args[:3] != ["busctl", "--system", "--json=short"]:
             raise AssertionError("Unexpected command: " + repr(args))
+        if self.never_answers:
+            return subprocess.CompletedProcess(args, 1, "", "D-Bus is not ready")
         if self.error:
             return subprocess.CompletedProcess(args, 1, "", self.error)
         action = args[3]
@@ -65,6 +95,12 @@ class Bus:
         elif action == "get-property":
             data, signature = self.mode, "u"
         elif args[-1] == "AvailableModes":
+            if isinstance(self.modes_error, Exception):
+                raise self.modes_error
+            if self.modes_error:
+                return subprocess.CompletedProcess(args, 1, "", self.modes_error)
+            if self.modes_json is not None:
+                return subprocess.CompletedProcess(args, 0, self.modes_json, "")
             data, signature = [self.modes], "au"
         elif args[-1] == "GetManagedObjects":
             data, signature = [{p: {} for p in self.devices}], "a{oa{sa{sv}}}"
@@ -85,6 +121,11 @@ class Bus:
     def writes(self):
         return [args for args, _ in self.calls if args[0] == "busctl" and args[3] == "set-property"]
 
+    def service_changes(self):
+        return [args for args, _ in self.calls if args[:2] in
+                (["systemctl", "enable"], ["systemctl", "disable"],
+                 ["systemctl", "start"], ["systemctl", "stop"])]
+
     def count(self, method):
         return sum(args[-1] == method for args, _ in self.calls)
 
@@ -99,6 +140,8 @@ class CardwireTests(CardwireIsolation):
         self.patch(gpu_engine, "_instance", None)
         self.patch(gpu_engine, "_config_backend", "firmware")
         self.patch(gpu_cardwire, "_available_cache", (float("-inf"), False))
+        self.patch(gpu_cardwire, "_active_cache", (float("-inf"), False))
+        self.patch(gpu_cardwire, "_available_modes_cache", (float("-inf"), None))
         self.patch(gpu_cardwire, "_read_failure", (float("-inf"), None))
         env = patch.dict(os.environ)
         env.start()
@@ -191,10 +234,109 @@ class CardwireTests(CardwireIsolation):
         with self.assertRaisesRegex(OSError, "cardwire is in Manual mode; choose Eco or Standard in Boreas"):
             self.client.request("status")
 
-    def test_smart_mode_is_refused(self):
+    def test_status_smart(self):
         self.bus.mode = 3
-        with self.assertRaisesRegex(OSError, "cardwire is in Smart mode; choose Eco or Standard in Boreas"):
-            self.client.request("status")
+        status = self.client.request("status")
+        self.assertEqual(status["policy"], "smart")
+        self.assertEqual(status["cardwire_mode"], 3)
+        self.assertIsNone(status["runtime_status"])
+        self.assertFalse(self.bus.writes())
+
+    def test_smart_from_integrated_writes_only_smart_without_outputs_probe(self):
+        self.bus.mode = 0
+        check = self.patch(self.client, "_check_outputs")
+        self.assertEqual(self.client.request("smart")["policy"], "smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["3"])
+        check.assert_not_called()
+
+    def test_smart_from_hybrid_writes_only_smart(self):
+        self.assertEqual(self.client.request("smart")["policy"], "smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["3"])
+        self.assertEqual(self.client.connectors, ["/sys/class/drm/card1-HDMI-A-1/status"])
+
+    def test_smart_already_selected_does_not_write_or_check_outputs(self):
+        self.bus.mode = 3
+        check = self.patch(self.client, "_check_outputs")
+        preflight = self.patch(self.client, "preflight", wraps=self.client.preflight)
+        self.assertEqual(self.client.request("smart")["policy"], "smart")
+        preflight.assert_called_once_with()
+        check.assert_not_called()
+        self.assertFalse(self.bus.writes())
+        self.assertFalse(self.client.mode_written)
+
+    def test_smart_from_hybrid_refuses_connected_dgpu_display_without_write(self):
+        self.put("/sys/class/drm/card1-HDMI-A-1/status", "connected")
+        with self.assertRaisesRegex(OSError, "^A display is connected to the dGPU; refusing Smart$"):
+            self.client.request("smart")
+        self.assertFalse(self.bus.writes())
+
+    def test_smart_ignores_connected_igpu_display(self):
+        self.put("/sys/class/drm/card0-HDMI-A-1/status", "connected")
+        self.assertEqual(self.client.request("smart")["policy"], "smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["3"])
+
+    def test_smart_preserves_unreadable_connector_message(self):
+        self.put("/sys/class/drm/card1-HDMI-A-1/status", "unknown")
+        with self.assertRaisesRegex(OSError, "^Cannot read connector status$"):
+            self.client.request("smart")
+        self.assertFalse(self.bus.writes())
+
+    def test_smart_from_manual_reveals_connectors_before_checking(self):
+        self.bus.mode = 2
+        with self.hidden_connectors():
+            self.assertEqual(self.client.request("smart")["policy"], "smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["1", "3"])
+
+    def test_smart_from_manual_display_refusal_restores_manual(self):
+        self.bus.mode = 2
+        self.put("/sys/class/drm/card1-HDMI-A-1/status", "connected")
+        with self.hidden_connectors(), self.assertRaisesRegex(OSError, "refusing Smart$"):
+            self.client.request("smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["1", "2"])
+        self.assertEqual(self.bus.mode, 2)
+        self.assertFalse(self.client.mode_written)
+
+    def test_smart_from_manual_hybrid_verification_failure_rolls_back(self):
+        self.bus.mode, self.bus.ignore_write = 2, True
+        with self.assertRaisesRegex(OSError, "^cardwire did not apply the requested policy$"):
+            self.client.request("smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["1", "2"])
+        self.assertEqual(self.bus.mode, 2)
+        self.assertFalse(self.client.mode_written)
+
+    def test_smart_from_manual_unapplied_smart_rolls_back(self):
+        self.bus.mode = 2
+        run = self.bus.run
+        def ignore_smart(args, **kwargs):
+            self.bus.ignore_write = args[3] == "set-property" and args[-1] == "3"
+            return run(args, **kwargs)
+        self.run.side_effect = ignore_smart
+        with self.assertRaisesRegex(ValueError, "^cardwire did not apply the requested policy$"):
+            self.client.request("smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["1", "3", "2"])
+        self.assertEqual(self.bus.mode, 2)
+        self.assertFalse(self.client.mode_written)
+
+    def test_unapplied_smart_is_value_error(self):
+        self.bus.ignore_write = True
+        with self.assertRaisesRegex(ValueError, "^cardwire did not apply the requested policy$"):
+            self.client.request("smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["3"])
+
+    def test_smart_from_manual_failed_write_after_apply_rolls_back(self):
+        self.bus.mode = 2
+        run = self.bus.run
+        def fail(args, **kwargs):
+            result = run(args, **kwargs)
+            if args[3] == "set-property" and args[-1] == "3":
+                raise subprocess.TimeoutExpired(args, 30)
+            return result
+        self.run.side_effect = fail
+        with self.assertRaisesRegex(OSError, "cardwire did not answer in time"):
+            self.client.request("smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["1", "3", "2"])
+        self.assertEqual(self.bus.mode, 2)
+        self.assertFalse(self.client.mode_written)
 
     def test_dbus_error_keeps_name_and_message(self):
         self.bus.error = "org.freedesktop.DBus.Error.AccessDenied: permission denied"
@@ -583,14 +725,465 @@ class CardwireTests(CardwireIsolation):
         self.assertEqual(self.bus.mode, 0)
         reset.assert_not_called()
 
-    def test_optimized_tracks_power_source(self):
-        d = self.make_daemon("cardwire", "optimized")
-        ac = self.patch(hw, "ac_online", return_value=False)
-        d.apply_gpu_target("optimized")
-        self.assertEqual(self.bus.mode, 0)
-        ac.return_value = True
-        d.apply_gpu_target("optimized")
+    def test_stale_optimized_falls_back_to_standard_once_regardless_of_power(self):
+        for online in (False, True):
+            for mode in (0, 1, 2, 3):
+                with self.subTest(online=online, mode=mode):
+                    d = self.make_daemon("cardwire", "optimized")
+                    # as a real start does: the saved pair comes from the file on disk
+                    d.cfg = config.Config(d.cfg.path)
+                    self.assertEqual(d.cfg["gpu_target"], "optimized")
+                    self.bus.mode, self.bus.calls = mode, []
+                    with patch.object(hw, "ac_online", return_value=online), \
+                            patch.object(d.cfg, "save", wraps=d.cfg.save) as save, \
+                            patch.object(d, "set_notice", wraps=d.set_notice) as notice:
+                        self.assertEqual(d.apply_gpu_target("optimized"), {})
+                        self.assertEqual(d.cfg["gpu_target"], "standard")
+                        self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "standard")
+                        self.assertEqual(self.bus.mode, 1)
+                        self.assertEqual([w[-1] for w in self.bus.writes()], ["1"])
+                        self.assertEqual(d.notice, "Optimized is not available with the cardwire backend. "
+                                         "The GPU mode was set to Standard.")
+                        d.apply_gpu_target(d.cfg["gpu_target"])
+                        save.assert_called_once_with()
+                        notice.assert_called_once_with(d.notice)
+                    self.assertEqual([w[-1] for w in self.bus.writes()], ["1", "1"])
+
+    def test_stale_optimized_with_cardwire_override_falls_back_to_standard(self):
+        d = self.make_daemon("firmware", "optimized")
+        os.environ["BOREAS_GPU_BACKEND"] = "cardwire"
+        d.cfg = config.Config(d.cfg.path)
+        self.assertEqual(d.cfg["gpu_target"], "optimized")
+        self.bus.mode = 0
+        self.patch(hw, "ac_online", return_value=False)
+        self.assertEqual(d.apply_gpu_target(d.cfg["gpu_target"]), {})
+        self.assertEqual(d.cfg["gpu_target"], "standard")
+        saved = config.Config(d.cfg.path)
+        self.assertEqual(saved["gpu_target"], "standard")
+        self.assertEqual(saved["gpu_backend"], "firmware")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["1"])
         self.assertEqual(self.bus.mode, 1)
+
+    def test_set_optimized_refused_on_effective_cardwire_before_saving(self):
+        for backend, override in (("cardwire", None), ("firmware", "cardwire"), ("ebpf", "cardwire")):
+            for target in ("eco", "standard", "smart", "optimized", "ultimate"):
+                with self.subTest(backend=backend, override=override, target=target), patch.dict(os.environ):
+                    if override is not None:
+                        os.environ["BOREAS_GPU_BACKEND"] = override
+                    d = self.make_daemon(backend, target)
+                    with open(d.cfg.path, "rb") as stream:
+                        before = stream.read()
+                    with patch.object(d.cfg, "save") as save, patch.object(d, "apply_gpu_target") as apply:
+                        with self.assertRaisesRegex(ValueError, "^Optimized is not available with the cardwire backend$"):
+                            d.handle({"cmd": "set_gpu", "target": "optimized"})
+                    self.assertEqual(d.cfg["gpu_target"], target)
+                    with open(d.cfg.path, "rb") as stream:
+                        self.assertEqual(stream.read(), before)
+                    save.assert_not_called()
+                    apply.assert_not_called()
+                    self.assertFalse(self.bus.writes())
+
+    def test_entering_cardwire_converts_optimized_to_standard_on_ac_and_battery(self):
+        for online in (True, False):
+            for mode in (0, 1, 2, 3):
+                with self.subTest(online=online, mode=mode):
+                    d = self.make_daemon("firmware", "optimized")
+                    self.bus.mode, self.bus.calls = mode, []
+                    with patch.object(hw, "ac_online", return_value=online):
+                        self.assertEqual(d.set_gpu_backend("cardwire"), {"backend": "cardwire"})
+                    self.assertEqual(d.cfg["gpu_target"], "standard")
+                    self.assertEqual(d.cfg["gpu_backend"], "cardwire")
+                    saved = config.Config(d.cfg.path)
+                    self.assertEqual(saved["gpu_target"], "standard")
+                    self.assertEqual(saved["gpu_backend"], "cardwire")
+                    self.assertEqual(self.bus.mode, 1)
+                    self.assertEqual([w[-1] for w in self.bus.writes()], ["1"])
+
+    def test_gpu_state_smart_has_no_backend_error_and_offers_smart(self):
+        gpu_engine.set_config_backend("cardwire")
+        self.bus.mode = 3
+        status = gpu.state()
+        self.assertEqual(status["mode"], gpu.SMART)
+        self.assertIsNone(status["backend_error"])
+        self.assertIs(status["has_smart"], True)
+        self.assertFalse(self.bus.writes())
+
+    def test_gpu_state_has_smart_false_for_other_backends(self):
+        for backend in ("firmware", "ebpf"):
+            with self.subTest(backend=backend):
+                gpu_engine.set_config_backend(backend)
+                with patch.object(gpu_engine.Engine, "request", return_value={"policy": "standard"}):
+                    self.assertIs(gpu.state()["has_smart"], False)
+        self.assertEqual(self.bus.count("AvailableModes"), 0)
+
+    def test_gpu_state_has_smart_false_without_available_mode_three(self):
+        gpu_engine.set_config_backend("cardwire")
+        self.bus.modes = [0, 1]
+        self.assertIs(gpu.state()["has_smart"], False)
+
+    def test_gpu_state_has_smart_false_when_cardwired_is_unreachable(self):
+        gpu_engine.set_config_backend("cardwire")
+        self.bus.error = "not ready"
+        status = gpu.state()
+        self.assertIs(status["has_smart"], False)
+        self.assertIn("not ready", status["backend_error"])
+
+    def test_gpu_state_available_modes_failure_does_not_escape(self):
+        gpu_engine.set_config_backend("cardwire")
+        for error, response in (("not ready", None), (None, "bad response"),
+                                (subprocess.TimeoutExpired([], 3), None)):
+            with self.subTest(error=error, response=response):
+                gpu_cardwire.clear_caches()
+                self.bus.modes_error, self.bus.modes_json = error, response
+                failure = gpu_cardwire._read_failure
+                for _ in range(2):
+                    status = gpu.state()
+                    self.assertIs(status["has_smart"], False)
+                    self.assertEqual(status["mode"], gpu.STANDARD)
+                    self.assertIsNone(status["backend_error"])
+                    self.assertEqual(gpu_cardwire._read_failure, failure)
+
+    def test_gpu_state_available_modes_cached_for_sixty_seconds_across_clients(self):
+        gpu_engine.set_config_backend("cardwire")
+        now = self.patch(gpu_cardwire.time, "monotonic", return_value=0)
+        for second in range(60):
+            now.return_value = second
+            self.assertTrue(gpu.state()["has_smart"])
+            self.assertIn(3, gpu_cardwire.Client().available_modes(fresh=False))
+        self.assertEqual(self.bus.count("AvailableModes"), 1)
+        now.return_value = 60
+        self.assertTrue(gpu.state()["has_smart"])
+        self.assertEqual(self.bus.count("AvailableModes"), 2)
+
+    def test_gpu_state_available_modes_failure_keeps_last_known_value_and_is_cached(self):
+        gpu_engine.set_config_backend("cardwire")
+        now = self.patch(gpu_cardwire.time, "monotonic", return_value=0)
+        for offered in (True, False):
+            with self.subTest(offered=offered):
+                gpu_cardwire.clear_caches()
+                self.bus.calls, self.bus.modes_error = [], None
+                self.bus.modes = [0, 1, 3] if offered else [0, 1]
+                self.assertIs(gpu.state()["has_smart"], offered)
+                now.return_value += 60
+                self.bus.modes_error = "AvailableModes failed"
+                for _ in range(10):
+                    status = gpu.state()
+                    self.assertIs(status["has_smart"], offered)
+                    self.assertEqual(status["mode"], gpu.STANDARD)
+                    self.assertIsNone(status["backend_error"])
+                self.assertEqual(self.bus.count("AvailableModes"), 2)
+
+    def test_clear_caches_and_fresh_available_invalidate_available_modes(self):
+        gpu_engine.set_config_backend("cardwire")
+        for invalidate in (gpu_cardwire.clear_caches, lambda: gpu_cardwire.available(fresh=True)):
+            with self.subTest(invalidate=invalidate):
+                gpu_cardwire.clear_caches()
+                self.bus.calls, self.bus.modes = [], [0, 1, 3]
+                self.assertTrue(gpu.state()["has_smart"])
+                self.bus.modes = [0, 1]
+                self.assertTrue(gpu.state()["has_smart"])
+                invalidate()
+                self.assertFalse(gpu.state()["has_smart"])
+                self.assertEqual(self.bus.count("AvailableModes"), 2)
+
+    def test_set_smart_queries_fresh_modes_and_propagates_dbus_error_before_saving(self):
+        d = self.make_daemon("cardwire", "standard")
+        self.assertTrue(gpu.state()["has_smart"])
+        self.bus.modes = [0, 1]
+        with self.assertRaisesRegex(ValueError, "cardwire does not offer Smart mode"):
+            d.handle({"cmd": "set_gpu", "target": "smart"})
+        self.bus.modes_error = "org.freedesktop.DBus.Error.AccessDenied: denied"
+        with self.assertRaisesRegex(OSError, "org.freedesktop.DBus.Error.AccessDenied: denied"):
+            d.handle({"cmd": "set_gpu", "target": "smart"})
+        self.assertEqual(self.bus.count("AvailableModes"), 3)
+        self.assertEqual(d.cfg["gpu_target"], "standard")
+        self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "standard")
+        self.assertFalse(self.bus.writes())
+
+    def test_set_backend_queries_fresh_integrated_modes_and_propagates_dbus_error(self):
+        d = self.make_daemon()
+        self.assertIn(0, self.client.available_modes(fresh=False))
+        self.bus.modes = [1, 3]
+        with self.assertRaisesRegex(ValueError, "cardwire does not offer Integrated mode"):
+            d.set_gpu_backend("cardwire")
+        self.bus.modes_error = "org.freedesktop.DBus.Error.AccessDenied: denied"
+        with self.assertRaisesRegex(OSError, "org.freedesktop.DBus.Error.AccessDenied: denied"):
+            d.set_gpu_backend("cardwire")
+        self.assertEqual(self.bus.count("AvailableModes"), 3)
+        self.assertEqual(d.cfg["gpu_backend"], "firmware")
+        self.assertEqual(config.Config(d.cfg.path)["gpu_backend"], "firmware")
+        self.assertFalse(self.bus.writes())
+
+    def test_set_smart_refused_on_other_backends_before_saving(self):
+        for backend in ("firmware", "ebpf"):
+            with self.subTest(backend=backend):
+                d = self.make_daemon(backend, "eco")
+                with self.assertRaisesRegex(ValueError, "^Smart mode needs the cardwire backend$"):
+                    d.handle({"cmd": "set_gpu", "target": "smart"})
+                self.assertEqual(d.cfg["gpu_target"], "eco")
+                self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "eco")
+        self.assertFalse(self.bus.writes())
+
+    def test_set_smart_refused_without_available_mode_three_before_saving(self):
+        d = self.make_daemon("cardwire", "standard")
+        self.bus.modes = [0, 1]
+        with self.assertRaisesRegex(ValueError, "^cardwire does not offer Smart mode on this device$"):
+            d.handle({"cmd": "set_gpu", "target": "smart"})
+        self.assertEqual(d.cfg["gpu_target"], "standard")
+        self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "standard")
+        self.assertFalse(self.bus.writes())
+
+    def test_set_smart_saves_target_and_never_calls_set_eco(self):
+        d = self.make_daemon("cardwire")
+        eco = self.patch(gpu, "set_eco")
+        self.assertEqual(d.handle({"cmd": "set_gpu", "target": "smart"}), {})
+        self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["3"])
+        eco.assert_not_called()
+
+    def test_set_smart_with_cardwire_override_keeps_target_when_config_reloads(self):
+        os.environ["BOREAS_GPU_BACKEND"] = "cardwire"
+        d = self.make_daemon("firmware")
+        self.assertEqual(d.handle({"cmd": "set_gpu", "target": "smart"}), {})
+        saved = config.Config(d.cfg.path)
+        self.assertEqual(saved["gpu_backend"], "firmware")
+        self.assertEqual(saved["gpu_target"], "smart")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["3"])
+
+    def test_adopt_smart_with_cardwire_override_keeps_target_when_config_reloads(self):
+        os.environ["BOREAS_GPU_BACKEND"] = "cardwire"
+        d = self.make_daemon("firmware", "eco")
+        self.bus.mode = 3
+        self.assertEqual(d.apply_gpu_target("eco"), {})
+        saved = config.Config(d.cfg.path)
+        self.assertEqual(saved["gpu_backend"], "firmware")
+        self.assertEqual(saved["gpu_target"], "smart")
+        self.assertFalse(self.bus.writes())
+
+    def test_nonexplicit_apply_adopts_cardwire_smart_and_saves_without_writing(self):
+        for target in ("eco", "standard"):
+            with self.subTest(target=target):
+                d = self.make_daemon("cardwire", target)
+                self.bus.mode = 3
+                with patch.object(daemon, "log") as log, patch.object(gpu, "set_eco") as eco:
+                    self.assertEqual(d.apply_gpu_target(target), {})
+                log.assert_called_once_with("GPU mode adopted from cardwire: smart")
+                self.assertEqual(d.cfg["gpu_target"], "smart")
+                self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "smart")
+                eco.assert_not_called()
+                self.assertFalse(self.bus.writes())
+
+    def test_nonexplicit_apply_never_adopts_smart_over_saved_ultimate(self):
+        d = self.make_daemon("cardwire", "ultimate")
+        self.bus.mode = 3
+        with patch.object(daemon, "log") as log:
+            self.assertEqual(d.apply_gpu_target("ultimate"), {})
+        self.assertEqual(d.cfg["gpu_target"], "ultimate")
+        self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "ultimate")
+        log.assert_not_called()
+        self.assertFalse(self.bus.writes())
+
+    def test_explicit_eco_replaces_smart_through_hybrid(self):
+        d = self.make_daemon("cardwire", "smart")
+        self.bus.mode = 3
+        self.assertEqual(d.handle({"cmd": "set_gpu", "target": "eco"}), {})
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["1", "0"])
+        self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "eco")
+
+    def test_explicit_standard_replaces_smart_and_optimized_is_refused(self):
+        ac = self.patch(hw, "ac_online", return_value=True)
+        for target, online, writes in (("standard", True, ["1"]), ("standard", False, ["1"]),
+                                       ("optimized", True, []), ("optimized", False, [])):
+            with self.subTest(target=target, online=online):
+                d = self.make_daemon("cardwire", "smart")
+                self.bus.mode, self.bus.calls = 3, []
+                ac.return_value = online
+                if target == "optimized":
+                    with self.assertRaisesRegex(ValueError, "^Optimized is not available with the cardwire backend$"):
+                        d.handle({"cmd": "set_gpu", "target": target})
+                else:
+                    self.assertEqual(d.handle({"cmd": "set_gpu", "target": target}), {})
+                self.assertEqual([w[-1] for w in self.bus.writes()], writes)
+                expected = "smart" if target == "optimized" else "standard"
+                self.assertEqual(d.cfg["gpu_target"], expected)
+                self.assertEqual(config.Config(d.cfg.path)["gpu_target"], expected)
+
+    def test_smart_ac_changes_do_not_apply_any_gpu_policy(self):
+        d = self.make_daemon("cardwire", "smart")
+        self.tick_ready(d)
+        self.bus.mode = 3
+        ac = self.patch(hw, "ac_online", return_value=False)
+        self.patch(daemon.time, "sleep")
+        self.patch(d, "switch_source_mode")
+        apply = self.patch(d, "apply_gpu_target")
+        for online in (False, True):
+            ac.return_value = online
+            d.tick()
+            self.assertEqual(d.last_ac, online)
+        apply.assert_not_called()
+        self.assertFalse(self.bus.writes())
+
+    def test_smart_ac_changes_from_hybrid_through_tick_never_write_to_bus(self):
+        d = self.make_daemon("cardwire", "smart")
+        self.tick_ready(d)
+        self.bus.mode = 1
+        ac = self.patch(hw, "ac_online", return_value=True)
+        self.patch(daemon.time, "sleep")
+        self.patch(d, "switch_source_mode")
+        for online in (False, True):
+            ac.return_value = online
+            d.tick()
+            self.assertEqual(d.last_ac, online)
+            self.assertEqual(self.bus.mode, 1)
+            self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "smart")
+            self.assertFalse(self.bus.writes())
+
+    def test_cardwire_ac_flips_with_each_saved_target_write_nothing(self):
+        for target in ("eco", "standard", "smart", "optimized"):
+            for mode in (0, 1, 3):
+                with self.subTest(target=target, mode=mode):
+                    d = self.make_daemon("cardwire", target)
+                    self.tick_ready(d)
+                    self.bus.mode, self.bus.calls = mode, []
+                    with patch.object(hw, "ac_online", return_value=False) as ac, \
+                            patch.object(daemon.time, "sleep"), patch.object(d, "switch_source_mode"), \
+                            patch.object(d, "apply_gpu_target", wraps=d.apply_gpu_target) as apply:
+                        for online in (False, True):
+                            ac.return_value = online
+                            d.tick()
+                            self.assertEqual(d.last_ac, online)
+                            self.assertEqual(d.cfg["gpu_target"], target)
+                            self.assertEqual(self.bus.mode, mode)
+                            self.assertFalse(self.bus.writes())
+                        apply.assert_not_called()
+
+    def test_smart_resume_and_boot_are_idempotent(self):
+        d = self.make_daemon("cardwire", "smart")
+        d.source_mode_pending = False
+        self.patch(d, "apply_extras")
+        self.patch(d, "switch_source_mode")
+        self.patch(hw, "ac_online", return_value=False)
+        self.bus.mode = 3
+        eco = self.patch(gpu, "set_eco")
+        d.reapply(at_boot=True)
+        d.reapply(at_boot=False)
+        self.assertIsNone(d.gpu_retry)
+        eco.assert_not_called()
+        self.assertFalse(self.bus.writes())
+
+    def test_smart_startup_retries_when_cardwired_comes_up_in_hybrid(self):
+        d = self.make_daemon("cardwire", "smart")
+        self.tick_ready(d)
+        self.patch(d, "apply_extras")
+        self.patch(d, "switch_source_mode")
+        now = self.patch(daemon.time, "monotonic", return_value=0)
+        self.bus.error = "not ready"
+        d.reapply(at_boot=True)
+        self.assertEqual(d.gpu_retry["target"], "smart")
+        self.assertFalse(self.bus.writes())
+        self.bus.error = None
+        now.return_value = 5
+        d.tick()
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["3"])
+        self.assertEqual(self.bus.mode, 3)
+        self.assertIsNone(d.gpu_retry)
+        self.assertEqual(d.notice, "")
+
+    def test_smart_retry_is_idempotent_when_cardwired_comes_up_in_smart(self):
+        d = self.make_daemon("cardwire", "smart")
+        now = self.patch(daemon.time, "monotonic", return_value=0)
+        self.bus.error = "not ready"
+        d.apply_gpu_target("smart")
+        self.assertIsNotNone(d.gpu_retry)
+        self.bus.error, self.bus.mode = None, 3
+        now.return_value = 5
+        d.retry_cardwire()
+        self.assertIsNone(d.gpu_retry)
+        self.assertFalse(self.bus.writes())
+
+    def test_smart_write_failure_uses_retry_and_explicit_error_paths(self):
+        d = self.make_daemon("cardwire", "smart")
+        self.bus.ignore_write = True
+        d.apply_gpu_target("smart")
+        self.assertEqual(d.gpu_retry["target"], "smart")
+        self.assertIn("Could not change the GPU mode: cardwire did not apply", d.notice)
+        with self.assertRaisesRegex(ValueError, "cardwire did not apply the requested policy"):
+            d.apply_gpu_target("smart", explicit=True)
+        self.assertIsNone(d.gpu_retry)
+
+    def test_leaving_cardwire_smart_for_firmware_saves_standard_without_firmware_writes(self):
+        d = self.make_daemon("cardwire", "smart")
+        self.bus.mode = 3
+        write = self.patch(hw, "set_attr")
+        self.assertEqual(d.set_gpu_backend("firmware"), {"backend": "firmware"})
+        saved = config.Config(d.cfg.path)
+        self.assertEqual(saved["gpu_backend"], "firmware")
+        self.assertEqual(saved["gpu_target"], "standard")
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["1"])
+        write.assert_not_called()
+
+    def test_leaving_stopped_cardwire_smart_for_ebpf_applies_and_saves_standard(self):
+        d = self.make_daemon("cardwire", "smart")
+        self.bus.mode, self.bus.active = 3, False
+        with patch.object(gpu_engine.Engine, "request", return_value={"policy": "standard"}), \
+                patch.object(gpu_engine.Engine, "set_eco") as eco:
+            self.assertEqual(d.set_gpu_backend("ebpf"), {"backend": "ebpf"})
+        eco.assert_called_once_with(False)
+        saved = config.Config(d.cfg.path)
+        self.assertEqual(saved["gpu_backend"], "ebpf")
+        self.assertEqual(saved["gpu_target"], "standard")
+        self.assertFalse(self.bus.writes())
+
+    def test_leaving_cardwire_makes_optimized_selectable_again(self):
+        for backend in ("firmware", "ebpf"):
+            for online in (False, True):
+                with self.subTest(backend=backend, online=online):
+                    d = self.make_daemon("cardwire", "smart")
+                    self.bus.mode, self.bus.active, self.bus.calls = 3, False, []
+                    with patch.object(gpu_engine.Engine, "request", return_value={"policy": "standard"}), \
+                            patch.object(hw, "ac_online", return_value=online), patch.object(gpu, "set_eco") as eco:
+                        self.assertEqual(d.set_gpu_backend(backend), {"backend": backend})
+                        self.assertIs(gpu.state()["has_optimized"], True)
+                        self.assertIs(gpu.state()["has_smart"], False)
+                        eco.reset_mock()
+                        self.assertEqual(d.handle({"cmd": "set_gpu", "target": "optimized"}), {})
+                        eco.assert_called_once_with(not online)
+                    saved = config.Config(d.cfg.path)
+                    self.assertEqual(saved["gpu_target"], "optimized")
+                    self.assertEqual(saved["gpu_backend"], backend)
+                    self.assertFalse(self.bus.writes())
+
+    def test_backend_save_failure_restores_cardwire_smart(self):
+        d = self.make_daemon("cardwire", "smart")
+        self.bus.mode = 3
+        with patch.object(d.cfg, "save", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                d.set_gpu_backend("firmware")
+        self.assertEqual(d.cfg["gpu_backend"], "cardwire")
+        self.assertEqual(d.cfg["gpu_target"], "smart")
+        self.assertEqual(gpu_engine.backend(), "cardwire")
+        self.assertEqual(self.bus.mode, 3)
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["1", "3"])
+        self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "smart")
+
+    def test_gpu_temperature_smart_never_runs_nvidia_smi(self):
+        d = self.make_daemon("cardwire", "smart")
+        self.patch(hw, "ac_online", return_value=True)
+        run = self.patch(daemon.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "48\n", ""))
+        self.assertEqual(d.gpu_temp({"engine": {"policy": "standard", "runtime_status": "active"}}), 48)
+        run.assert_called_once_with(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+                                    capture_output=True, text=True, timeout=3)
+        d.gpu_temp_cache = (float("-inf"), None)
+        run.reset_mock()
+        self.assertIsNone(d.gpu_temp({"engine": {"policy": "smart", "runtime_status": "active"}}))
+        run.assert_not_called()
+        self.assertFalse(self.bus.calls)
+
+    def test_cli_sends_smart_target(self):
+        with patch.object(client, "call", return_value={}) as call:
+            self.assertEqual(client.main(["gpu", "smart"]), 0)
+        call.assert_called_once_with("set_gpu", target="smart", timeout=60)
+        self.assertIn("gpu eco|standard|optimized|ultimate|smart", client.USAGE)
 
     def test_gpu_state_reports_cardwire_and_engine_runtime(self):
         gpu_engine.set_config_backend("cardwire")
@@ -600,6 +1193,23 @@ class CardwireTests(CardwireIsolation):
         self.assertEqual(status["dgpu_runtime"], "active")
         self.assertIsNone(gpu.eco_refusal(status))
         self.assertIsNone(gpu.eco_refusal({"backend": "cardwire"}))
+
+    def test_gpu_state_hides_optimized_only_on_cardwire(self):
+        for backend in ("firmware", "ebpf", "cardwire"):
+            with self.subTest(backend=backend):
+                gpu_engine.set_config_backend(backend)
+                with patch.object(gpu_engine.Engine, "request", return_value={"policy": "standard"}):
+                    status = gpu.state()
+                self.assertIs(status["has_eco"], True)
+                self.assertIs(status["has_optimized"], backend != "cardwire")
+                self.assertIs(status["has_smart"], backend == "cardwire")
+
+    def test_gpu_state_optimized_on_firmware_still_requires_eco(self):
+        for capable in (False, True):
+            with self.subTest(capable=capable), patch.object(gpu, "eco_capable", return_value=capable):
+                status = gpu.state()
+                self.assertIs(status["has_eco"], capable)
+                self.assertIs(status["has_optimized"], capable)
 
     def test_gpu_state_does_not_probe_cardwire_on_unsupported_device(self):
         self.patch(gpu, "supported", return_value=False)
@@ -935,15 +1545,20 @@ class CardwireTests(CardwireIsolation):
         self.assertIs(gpu_engine._instance, old)
         self.assertFalse(self.bus.writes())
 
-    def test_optimized_battery_monitor_preflight_preserves_helper(self):
+    def test_optimized_entering_cardwire_on_battery_with_monitor_applies_standard(self):
         d = self.make_daemon("ebpf", "optimized")
+        old = gpu_engine._instance = gpu_engine.Engine()
         self.patch(hw, "ac_online", return_value=False)
         self.put("/sys/class/drm/card1-HDMI-A-1/status", "connected")
-        with patch.object(gpu_engine, "reset") as reset:
-            with self.assertRaisesRegex(OSError, "A display is connected"):
-                d.set_gpu_backend("cardwire")
-        reset.assert_not_called()
-        self.assertFalse(self.bus.writes())
+        with patch.object(old, "close") as close, patch.object(gpu_cardwire.Client, "_check_outputs") as check:
+            self.assertEqual(d.set_gpu_backend("cardwire"), {"backend": "cardwire"})
+        close.assert_called_once_with(strict=True)
+        check.assert_not_called()
+        self.assertEqual(d.cfg["gpu_backend"], "cardwire")
+        self.assertEqual(d.cfg["gpu_target"], "standard")
+        self.assertEqual(config.Config(d.cfg.path)["gpu_target"], "standard")
+        self.assertEqual(self.bus.mode, 1)
+        self.assertEqual([w[-1] for w in self.bus.writes()], ["1"])
 
     def test_cardwire_readability_preflight_does_not_release_helper(self):
         d = self.make_daemon("ebpf")
@@ -1170,14 +1785,16 @@ class CardwireTests(CardwireIsolation):
         self.assertEqual(self.bus.mode, 2)
         self.assertEqual([args[-1] for args in self.bus.writes()], ['1', '2'])
 
-    def test_smart_selection_optimized_on_battery_reveals_outputs(self):
+    def test_smart_selection_optimized_on_battery_converts_to_standard(self):
         d = self.make_daemon(target='optimized')
         self.bus.mode = 3
         self.patch(hw, 'ac_online', return_value=False)
         with self.hidden_connectors():
             d.set_gpu_backend('cardwire')
-        self.assertEqual(self.bus.mode, 0)
-        self.assertEqual([args[-1] for args in self.bus.writes()], ['1', '0'])
+        self.assertEqual(self.bus.mode, 1)
+        self.assertEqual([args[-1] for args in self.bus.writes()], ['1'])
+        self.assertEqual(d.cfg['gpu_target'], 'standard')
+        self.assertEqual(config.Config(d.cfg.path)['gpu_target'], 'standard')
 
     def test_manual_selection_eco_reveals_outputs(self):
         d = self.make_daemon(target='eco')
@@ -1209,9 +1826,21 @@ class CardwireTests(CardwireIsolation):
     def test_ebpf_eco_preflight_skips_hidden_connector_check(self):
         self.helper_eco_transition('eco')
 
-    def test_ebpf_eco_preflight_for_battery_optimized_skips_outputs(self):
+    def test_ebpf_battery_optimized_entering_cardwire_applies_standard_without_outputs_check(self):
+        d = self.make_daemon('ebpf', 'optimized')
+        self.known_devices()
+        old = gpu_engine._instance = gpu_engine.Engine()
         self.patch(hw, 'ac_online', return_value=False)
-        self.helper_eco_transition('optimized')
+        with patch.object(old, 'close') as close, patch.object(old, 'request') as request, \
+                patch.object(gpu_cardwire.Client, '_check_outputs') as check:
+            self.assertEqual(d.set_gpu_backend('cardwire'), {'backend': 'cardwire'})
+        close.assert_called_once_with(strict=True)
+        request.assert_not_called()
+        check.assert_not_called()
+        self.assertEqual(d.cfg['gpu_target'], 'standard')
+        self.assertEqual(config.Config(d.cfg.path)['gpu_target'], 'standard')
+        self.assertEqual(self.bus.mode, 1)
+        self.assertEqual([w[-1] for w in self.bus.writes()], ['1'])
 
     def test_ebpf_eco_preflight_still_requires_readable_cardwire(self):
         d = self.make_daemon('ebpf', 'eco')
@@ -1738,9 +2367,23 @@ class CardwireTests(CardwireIsolation):
     def test_live_eco_helper_skips_preflight_until_release(self):
         self.assert_live_eco_helper_skips_preflight('eco')
 
-    def test_live_eco_helper_battery_optimized_skips_preflight_until_release(self):
+    def test_live_eco_helper_battery_optimized_enters_cardwire_as_standard(self):
+        d = self.make_daemon('ebpf', 'optimized')
+        old = gpu_engine._instance = gpu_engine.Engine()
+        self.patch(old, 'process', Mock(poll=Mock(return_value=None)))
+        request = self.patch(old, 'request', return_value={'policy': 'eco'})
         self.patch(hw, 'ac_online', return_value=False)
-        self.assert_live_eco_helper_skips_preflight('optimized')
+        self.put('/sys/class/drm/card1-HDMI-A-1/status', 'connected')
+        with patch.object(old, 'close') as close, patch.object(gpu_cardwire.Client, '_check_outputs') as check:
+            self.assertEqual(d.set_gpu_backend('cardwire'), {'backend': 'cardwire'})
+        request.assert_called_once_with('status')
+        close.assert_called_once_with(strict=True)
+        check.assert_not_called()
+        self.assertEqual(d.cfg['gpu_backend'], 'cardwire')
+        self.assertEqual(d.cfg['gpu_target'], 'standard')
+        self.assertEqual(config.Config(d.cfg.path)['gpu_target'], 'standard')
+        self.assertEqual(self.bus.mode, 1)
+        self.assertEqual([w[-1] for w in self.bus.writes()], ['1'])
 
     def assert_busctl_exception_is_sanitized(self, exc, expected, command):
         self.run.side_effect = exc
@@ -1769,3 +2412,644 @@ class CardwireTests(CardwireIsolation):
     def test_other_subprocess_failure_hides_argv_and_logs_detail(self):
         exc = subprocess.CalledProcessError(1, ['busctl', '--system', gpu_cardwire.SERVICE])
         self.assert_busctl_exception_is_sanitized(exc, 'cardwire D-Bus request failed', 'status')
+
+    def assert_selection(self, d, backend, target):
+        self.assertEqual((d.cfg['gpu_backend'], d.cfg['gpu_target']), (backend, target))
+        saved = config.Config(d.cfg.path)
+        self.assertEqual((saved['gpu_backend'], saved['gpu_target']), (backend, target))
+        self.assertEqual(gpu_engine.backend(), backend)
+
+    def assert_service(self, active, enabled):
+        self.assertEqual((self.bus.active, self.bus.unit_file_state),
+                         (active, 'enabled' if enabled else 'disabled'))
+        self.assertEqual(self.bus.owner, active)
+
+    def assert_stop_from_firmware(self, mode):
+        self.bus.mode, self.bus.unit_file_state = mode, 'enabled'
+        d = self.make_daemon('firmware', 'eco')
+        with patch.object(gpu_engine.Engine, 'request', return_value={'policy': 'eco'}), \
+                patch.object(gpu_engine.Engine, 'set_eco') as policy:
+            self.assertEqual(d.set_gpu_backend('ebpf', stop_cardwired=True), {'backend': 'ebpf'})
+        policy.assert_called_once_with(True)
+        self.assertEqual([w[-1] for w in self.bus.writes()], ['1'] if mode != 1 else [])
+        self.assertEqual(self.bus.service_changes(), [['systemctl', 'disable', '--now', 'cardwired.service']])
+        if mode != 1:
+            args = [args for args, _ in self.bus.calls]
+            self.assertLess(args.index(self.bus.writes()[0]), args.index(self.bus.service_changes()[0]))
+        self.assert_service(False, False)
+        self.assert_selection(d, 'ebpf', 'eco')
+
+    def test_stop_flag_firmware_integrated_writes_hybrid_before_stop(self):
+        self.assert_stop_from_firmware(0)
+
+    def test_stop_flag_firmware_hybrid_does_not_write_mode(self):
+        self.assert_stop_from_firmware(1)
+
+    def assert_stop_from_cardwire(self, mode, target):
+        self.bus.mode, self.bus.unit_file_state = mode, 'enabled'
+        d = self.make_daemon('cardwire', target)
+        with patch.object(gpu_engine.Engine, 'request', return_value={'policy': 'standard'}), \
+                patch.object(gpu_engine.Engine, 'set_eco') as policy:
+            d.set_gpu_backend('ebpf', stop_cardwired=True)
+        self.assertEqual([w[-1] for w in self.bus.writes()], ['1'])
+        self.assertEqual(self.bus.service_changes(), [['systemctl', 'disable', '--now', 'cardwired.service']])
+        args = [args for args, _ in self.bus.calls]
+        write = args.index(self.bus.writes()[0])
+        stop = args.index(self.bus.service_changes()[0])
+        self.assertLess(write, stop)
+        self.assertTrue(any(a[0] == 'busctl' and a[3] == 'get-property' for a in args[write + 1:stop]))
+        self.assert_service(False, False)
+        self.assert_selection(d, 'ebpf', 'standard' if target == 'smart' else target)
+        policy.assert_called_once_with(target == 'eco')
+
+    def test_stop_flag_cardwire_standard_releases_before_stop(self):
+        self.assert_stop_from_cardwire(1, 'standard')
+
+    def test_stop_flag_cardwire_smart_releases_and_saves_standard(self):
+        self.assert_stop_from_cardwire(3, 'smart')
+
+    def test_stop_flag_cardwire_eco_releases_before_stop(self):
+        self.assert_stop_from_cardwire(0, 'eco')
+
+    def assert_stop_rollback(self, backend, mode, target):
+        self.bus.mode, self.bus.unit_file_state = mode, 'enabled'
+        d = self.make_daemon(backend, target)
+        def fail_status(engine, cmd):
+            self.assert_service(False, False)
+            raise OSError('helper status failed')
+        with patch.object(gpu_engine.Engine, 'request', fail_status), \
+                patch.object(gpu_cardwire, 'wait_ready', wraps=gpu_cardwire.wait_ready) as wait:
+            with self.assertRaisesRegex(OSError, '^helper status failed$'):
+                d.set_gpu_backend('ebpf', stop_cardwired=True)
+        wait.assert_called_once_with(30)
+        self.assertEqual(self.bus.service_changes(), [
+            ['systemctl', 'disable', '--now', 'cardwired.service'],
+            ['systemctl', 'enable', '--now', 'cardwired.service']])
+        self.assert_service(True, True)
+        self.assert_selection(d, backend, target)
+        self.assertEqual(self.bus.mode, mode)
+        self.assertEqual([w[-1] for w in self.bus.writes()], ['1', str(mode)])
+
+    def test_stop_flag_failure_restores_firmware_original_mode(self):
+        self.assert_stop_rollback('firmware', 0, 'eco')
+
+    def test_stop_flag_failure_restores_cardwire_smart(self):
+        self.assert_stop_rollback('cardwire', 3, 'smart')
+
+    def test_stop_flag_failure_restores_cardwire_eco(self):
+        self.assert_stop_rollback('cardwire', 0, 'eco')
+
+    def test_stop_flag_failure_restores_cardwire_standard(self):
+        self.assert_stop_rollback('cardwire', 1, 'standard')
+
+    def assert_stop_operation_failure(self, no_effect=False, partial=False, backend='firmware'):
+        self.bus.mode, self.bus.unit_file_state = 0, 'enabled'
+        self.bus.service_no_effect = no_effect
+        self.bus.service_failure = None if no_effect else '  stop denied  \n'
+        self.bus.service_error_after_change = partial
+        d = self.make_daemon(backend, 'eco')
+        with patch.object(gpu_engine.subprocess, 'Popen') as spawn:
+            with self.assertRaises(OSError) as raised:
+                d.set_gpu_backend('ebpf', stop_cardwired=True)
+        expected = ('cardwired is still running after Boreas stopped it' if no_effect else
+                    'cardwired service operation failed: stop denied')
+        self.assertEqual(str(raised.exception), expected)
+        self.assert_service(True, True)
+        self.assert_selection(d, backend, 'eco')
+        self.assertEqual(self.bus.mode, 0)
+        self.assertEqual(self.bus.service_changes(), [
+            ['systemctl', 'disable', '--now', 'cardwired.service'],
+            ['systemctl', 'enable', '--now', 'cardwired.service']])
+        spawn.assert_not_called()
+
+    def test_failed_disable_restores_recorded_state_and_firmware_mode(self):
+        self.assert_stop_operation_failure()
+
+    def test_partially_failed_disable_restores_service_and_policy(self):
+        self.assert_stop_operation_failure(partial=True, backend='cardwire')
+
+    def test_ineffective_disable_restores_service_and_policy(self):
+        self.assert_stop_operation_failure(no_effect=True, backend='cardwire')
+
+    def test_stop_flag_verifies_hybrid_before_any_service_change(self):
+        d = self.make_daemon('firmware', 'eco')
+        self.bus.mode, self.bus.ignore_write = 0, True
+        with self.assertRaisesRegex(OSError, '^cardwire did not apply the requested policy$'):
+            d.set_gpu_backend('ebpf', stop_cardwired=True)
+        self.assertEqual(self.bus.service_changes(), [])
+        self.assertEqual(self.bus.mode, 0)
+        self.assert_selection(d, 'firmware', 'eco')
+
+    def test_stop_flag_strict_release_failure_restores_cardwire_policy(self):
+        d = self.make_daemon('cardwire', 'eco')
+        self.bus.mode, self.bus.ignore_write = 0, True
+        with self.assertRaisesRegex(OSError, '^cardwire did not apply the requested policy$'):
+            d.set_gpu_backend('ebpf', stop_cardwired=True)
+        self.assertEqual(self.bus.service_changes(), [])
+        self.assertEqual(self.bus.mode, 0)
+        self.assert_selection(d, 'cardwire', 'eco')
+
+    def test_stop_flag_nonservice_refusals_do_not_stop_service(self):
+        d = self.make_daemon()
+        cases = [(patch.object(gpu, 'supported', return_value=False), 'GPU switching is not supported'),
+                 (patch.object(gpu, 'eco_capable', return_value=False), 'needs an NVIDIA dGPU')]
+        with patch.object(gpu, 'amd_ebpf_supported', return_value=False):
+            for refusal, text in cases:
+                with self.subTest(text=text), refusal:
+                    with self.assertRaisesRegex(ValueError, text):
+                        d.set_gpu_backend('ebpf', stop_cardwired=True)
+        d.cfg['gpu_target'] = 'ultimate'
+        with self.assertRaisesRegex(ValueError, 'Leave Ultimate'):
+            d.set_gpu_backend('ebpf', stop_cardwired=True)
+        self.assertEqual(self.bus.service_changes(), [])
+        self.assertFalse(self.bus.writes())
+
+    def test_no_stop_flag_refuses_every_active_previous_owner_without_writes(self):
+        for backend, mode in [('firmware', 0), ('cardwire', 1), ('cardwire', 3)]:
+            with self.subTest(backend=backend, mode=mode):
+                self.bus.mode = mode
+                d = self.make_daemon(backend)
+                prefix = ('Choose Standard in Boreas first, then stop cardwired (sudo systemctl disable --now cardwired) and select the eBPF engine'
+                          if backend == 'cardwire' and mode != 1 else
+                          'Stop cardwired first (sudo systemctl disable --now cardwired), then select the eBPF engine')
+                with patch.object(gpu_engine.subprocess, 'Popen') as spawn, patch.object(gpu_engine, 'reset') as reset:
+                    with self.assertRaises(ValueError) as raised:
+                        d.set_gpu_backend('ebpf')
+                self.assertEqual(str(raised.exception), prefix + ', or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)')
+                spawn.assert_not_called()
+                reset.assert_not_called()
+                self.assertEqual(self.bus.service_changes(), [])
+                self.assertFalse(self.bus.writes())
+                self.assert_selection(d, backend, 'standard')
+
+    def test_stop_flag_absent_service_keeps_existing_selection_path(self):
+        self.bus.active, self.bus.owner = False, False
+        d = self.make_daemon()
+        with patch.object(gpu_engine.Engine, 'request', return_value={'policy': 'standard'}), \
+                patch.object(gpu_engine.Engine, 'set_eco') as policy:
+            d.set_gpu_backend('ebpf', stop_cardwired=True)
+        self.assertEqual(self.bus.service_changes(), [])
+        self.assertFalse(self.bus.writes())
+        policy.assert_called_once_with(False)
+        self.assert_selection(d, 'ebpf', 'standard')
+
+    def test_stop_flag_preserves_inactive_cardwire_saved_mode_refusal(self):
+        d = self.make_daemon('cardwire', 'eco')
+        self.bus.active, self.bus.unit_file_state = False, 'enabled'
+        self.put('/var/lib/cardwire/mode.json', json.dumps({'mode': 'integrated'}))
+        with self.assertRaisesRegex(OSError, 'cardwire will block the dGPU again'):
+            d.set_gpu_backend('ebpf', stop_cardwired=True)
+        self.assertEqual(self.bus.service_changes(), [])
+        self.assertFalse(self.bus.writes())
+        self.assert_selection(d, 'cardwire', 'eco')
+
+    def test_stop_rollback_restores_active_only_and_enabled_only(self):
+        for active, enabled, expected in [(True, False, ['start']), (False, True, ['enable'])]:
+            with self.subTest(active=active, enabled=enabled):
+                gpu_engine.reset(release=False)
+                self.bus.calls.clear()
+                self.bus.active, self.bus.owner = active, active
+                self.bus.unit_file_state = 'enabled' if enabled else 'disabled'
+                self.bus.mode = 1
+                d = self.make_daemon()
+                with patch.object(gpu_engine.Engine, 'request', side_effect=OSError('status failed')):
+                    with self.assertRaisesRegex(OSError, '^status failed$'):
+                        d.set_gpu_backend('ebpf', stop_cardwired=True)
+                self.assertEqual(self.bus.service_changes(), [
+                    ['systemctl', 'disable', '--now', 'cardwired.service'],
+                    ['systemctl', *expected, 'cardwired.service']])
+                self.assert_service(active, enabled)
+                self.assert_selection(d, 'firmware', 'standard')
+
+    def assert_start_selection(self, previous):
+        d = self.make_daemon(previous, 'eco')
+        self.bus.active, self.bus.owner = False, False
+        old = None
+        if previous == 'ebpf':
+            old = gpu_engine.get()
+        with patch.object(gpu_cardwire, 'wait_ready', wraps=gpu_cardwire.wait_ready) as wait, \
+                patch.object(gpu_engine.Engine, 'request', return_value={'policy': 'eco'}), \
+                patch.object(gpu_engine.Engine, 'close') as release:
+            d.set_gpu_backend('cardwire', start_cardwired=True)
+        wait.assert_called_once_with()
+        if old is not None:
+            release.assert_called_once_with(strict=True)
+        self.assertEqual(self.bus.service_changes(), [['systemctl', 'enable', '--now', 'cardwired.service']])
+        self.assert_service(True, True)
+        self.assert_selection(d, 'cardwire', 'eco')
+        self.assertEqual(self.bus.mode, 0)
+
+    def test_start_flag_firmware_selects_and_applies_cardwire(self):
+        self.assert_start_selection('firmware')
+
+    def test_start_flag_ebpf_selects_and_applies_cardwire(self):
+        self.assert_start_selection('ebpf')
+
+    def assert_start_rollback(self, previous, enabled, failure):
+        self.bus.active, self.bus.owner = False, False
+        self.bus.unit_file_state = 'enabled' if enabled else 'disabled'
+        d = self.make_daemon(previous, 'eco')
+        if failure == 'integrated':
+            self.bus.modes = [1, 3]
+            expected = 'cardwire does not offer Integrated mode on this device'
+        elif failure == 'mode':
+            self.bus.ignore_write = True
+            expected = 'cardwire did not apply the requested policy'
+        else:
+            self.bus.never_answers = True
+            expected = 'cardwired did not answer on D-Bus after it was started'
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(gpu_cardwire.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(gpu_cardwire.time, 'sleep', side_effect=sleep) as sleeps, \
+                patch.object(gpu_engine.Engine, 'request', return_value={'policy': 'eco'}), \
+                patch.object(gpu_engine.Engine, 'set_eco') as policy:
+            with self.assertRaises((ValueError, OSError)) as raised:
+                d.set_gpu_backend('cardwire', start_cardwired=True)
+        self.assertEqual(str(raised.exception), expected)
+        if failure == 'wait':
+            self.assertEqual(clock[0], 15)
+            self.assertEqual(sleeps.call_count, 30)
+        self.assertEqual(self.bus.service_changes(), [
+            ['systemctl', 'enable', '--now', 'cardwired.service'],
+            ['systemctl', 'stop', 'cardwired.service'] if enabled else
+            ['systemctl', 'disable', '--now', 'cardwired.service']])
+        self.assert_service(False, enabled)
+        self.assert_selection(d, previous, 'eco')
+        if previous == 'ebpf' and failure == 'mode':
+            policy.assert_called_once_with(True)
+            args = [a for a, _ in self.bus.calls]
+            self.assertLess(args.index(self.bus.writes()[-1]), args.index(self.bus.service_changes()[-1]))
+        else:
+            policy.assert_not_called()
+
+    def test_start_rollback_disabled_firmware_integrated_not_offered(self):
+        self.assert_start_rollback('firmware', False, 'integrated')
+
+    def test_start_rollback_enabled_ebpf_integrated_not_offered(self):
+        self.assert_start_rollback('ebpf', True, 'integrated')
+
+    def test_start_rollback_disabled_ebpf_mode_write_fails(self):
+        self.assert_start_rollback('ebpf', False, 'mode')
+
+    def test_start_rollback_enabled_firmware_mode_write_fails(self):
+        self.assert_start_rollback('firmware', True, 'mode')
+
+    def test_start_wait_expiry_restores_disabled_service(self):
+        self.assert_start_rollback('ebpf', False, 'wait')
+
+    def test_start_wait_expiry_restores_enabled_inactive_service(self):
+        self.assert_start_rollback('firmware', True, 'wait')
+
+    def test_start_flag_missing_installation_keeps_exact_old_refusal(self):
+        d = self.make_daemon()
+        self.bus.active = False
+        self.patch(gpu_cardwire, 'installed', return_value=False)
+        with self.assertRaises(ValueError) as raised:
+            d.set_gpu_backend('cardwire', start_cardwired=True)
+        self.assertEqual(str(raised.exception), 'cardwire is not running: install it and enable cardwired.service')
+        self.assertEqual(self.bus.service_changes(), [])
+
+    def test_start_flag_active_service_does_not_enable_it(self):
+        d = self.make_daemon()
+        d.set_gpu_backend('cardwire', start_cardwired=True)
+        self.assertEqual(self.bus.service_changes(), [])
+        self.assert_service(True, False)
+        self.assert_selection(d, 'cardwire', 'standard')
+
+    def test_no_start_flag_stopped_installation_names_option(self):
+        self.bus.active = False
+        d = self.make_daemon()
+        with self.assertRaises(ValueError) as raised:
+            d.set_gpu_backend('cardwire')
+        self.assertEqual(str(raised.exception), 'cardwire is not running: install it and enable cardwired.service, or let Boreas start it (boreasctl gpu-backend cardwire --start-cardwired)')
+        self.assertEqual(self.bus.service_changes(), [])
+
+    def test_start_flag_nonservice_refusals_do_not_start_service(self):
+        d = self.make_daemon()
+        self.bus.active = False
+        with patch.object(gpu, 'supported', return_value=False):
+            with self.assertRaisesRegex(ValueError, 'GPU switching is not supported'):
+                d.set_gpu_backend('cardwire', start_cardwired=True)
+        d.cfg['gpu_target'] = 'ultimate'
+        with self.assertRaisesRegex(ValueError, 'Leave Ultimate'):
+            d.set_gpu_backend('cardwire', start_cardwired=True)
+        d.cfg['gpu_target'] = 'standard'
+        self.put(hw.ARMOURY + '/dgpu_disable/current_value', 1)
+        with self.assertRaisesRegex(ValueError, 'Leave firmware Eco and reboot'):
+            d.set_gpu_backend('cardwire', start_cardwired=True)
+        self.assertEqual(self.bus.service_changes(), [])
+        self.assertFalse(self.bus.writes())
+
+    def test_firmware_ignores_both_service_flags(self):
+        for previous in ('cardwire', 'ebpf'):
+            with self.subTest(previous=previous):
+                self.bus.calls.clear()
+                d = self.make_daemon(previous)
+                d.set_gpu_backend('firmware', stop_cardwired=True, start_cardwired=True)
+                self.assertEqual(self.bus.service_changes(), [])
+                self.assert_selection(d, 'firmware', 'standard')
+
+    def test_same_backend_ignores_service_flags(self):
+        for backend in ('firmware', 'ebpf', 'cardwire'):
+            with self.subTest(backend=backend):
+                d = self.make_daemon(backend)
+                before = len(self.bus.calls)
+                self.assertEqual(d.set_gpu_backend(backend, stop_cardwired=True, start_cardwired=True), {'backend': backend})
+                self.assertEqual(len(self.bus.calls), before)
+
+    def test_dispatcher_only_literal_json_true_enables_each_flag(self):
+        d = self.make_daemon()
+        for value in ('yes', 1, 'true', False, None, True):
+            for backend, flag in [('ebpf', 'stop_cardwired'), ('cardwire', 'start_cardwired')]:
+                with self.subTest(value=value, flag=flag), patch.object(d, 'set_gpu_backend', return_value={}) as select:
+                    d.handle({'cmd': 'set_gpu_backend', 'backend': backend, flag: value})
+                    select.assert_called_once_with(backend, stop_cardwired=flag == 'stop_cardwired' and value is True,
+                                                   start_cardwired=flag == 'start_cardwired' and value is True)
+
+    def test_dispatcher_cannot_choose_another_systemd_unit(self):
+        d = self.make_daemon()
+        with patch.object(gpu_engine.Engine, 'request', return_value={'policy': 'standard'}), \
+                patch.object(gpu_engine.Engine, 'set_eco'):
+            d.handle({'cmd': 'set_gpu_backend', 'backend': 'ebpf', 'stop_cardwired': True,
+                      'unit': 'sshd.service', 'service': 'other.service'})
+        self.assertEqual(self.bus.service_changes(), [['systemctl', 'disable', '--now', 'cardwired.service']])
+        for args in self.bus.service_changes():
+            self.assertEqual(args[-1], 'cardwired.service')
+
+    def test_service_helper_whitelist_fixed_unit_and_argv(self):
+        import inspect
+        self.assertEqual(list(inspect.signature(gpu_cardwire.change_service).parameters), ['verb', 'now'])
+        for verb in ('restart', 'reboot', 'isolate', 'enable --now', 'stop; reboot'):
+            with self.subTest(verb=verb), self.assertRaises(ValueError):
+                gpu_cardwire.change_service(verb)
+        with self.assertRaises(ValueError):
+            gpu_cardwire.change_service('start', now=True)
+        self.assertEqual(self.bus.calls, [])
+        for verb, now in [('enable', False), ('disable', True), ('start', False), ('stop', False)]:
+            gpu_cardwire.change_service(verb, now=now)
+            args, kwargs = self.bus.calls[-1]
+            self.assertEqual(args, ['systemctl', verb, *(['--now'] if now else []), 'cardwired.service'])
+            self.assertEqual(kwargs, {'capture_output': True, 'text': True, 'timeout': 30})
+
+    def test_service_helper_failure_and_timeout_include_trimmed_stderr_and_clear_cache(self):
+        for failure, expected in [('  denied\n', 'cardwired service operation failed: denied'),
+                                  (subprocess.TimeoutExpired(['systemctl'], 30, stderr=b'  stalled\n'),
+                                   'cardwired service operation timed out: stalled')]:
+            with self.subTest(expected=expected):
+                self.bus.service_failure = failure
+                with patch.object(gpu_cardwire, 'clear_caches', wraps=gpu_cardwire.clear_caches) as clear:
+                    with self.assertRaises(OSError) as raised:
+                        gpu_cardwire.change_service('disable', now=True)
+                self.assertEqual(str(raised.exception), expected)
+                clear.assert_called_once_with()
+
+    def test_service_state_requires_exact_enabled_unit_file_state(self):
+        for state in ('disabled', 'static', 'enabled-runtime', 'enabled'):
+            for active in (True, False):
+                with self.subTest(state=state, active=active):
+                    self.bus.active, self.bus.unit_file_state = active, state
+                    self.assertEqual(gpu_cardwire.service_state(), (active, state == 'enabled'))
+
+    def test_bus_fake_rejects_other_units_and_verbs(self):
+        for args in [['systemctl', 'stop', 'other.service'], ['systemctl', 'restart', 'cardwired.service'],
+                     ['systemctl', 'start', '--now', 'cardwired.service']]:
+            with self.subTest(args=args), self.assertRaises(AssertionError):
+                self.bus.run(args)
+        # Valid operations also update the fake's recorded service state.
+        gpu_cardwire.change_service('stop')
+        self.assertFalse(self.bus.active)
+
+    def test_wait_polls_until_mode_answers(self):
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(gpu_cardwire.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(gpu_cardwire.time, 'sleep', side_effect=sleep) as sleeps, \
+                patch.object(gpu_cardwire, '_mode', side_effect=[OSError('not ready'), 1]) as mode:
+            gpu_cardwire.wait_ready()
+        self.assertEqual(clock[0], 0.5)
+        sleeps.assert_called_once_with(0.5)
+        self.assertEqual(mode.call_count, 2)
+
+    def test_service_restore_failure_uses_combined_error_and_notice(self):
+        d = self.make_daemon('cardwire', 'smart')
+        self.bus.mode, self.bus.unit_file_state = 3, 'enabled'
+        def fail_status(engine, cmd):
+            self.bus.service_failure = 'restore denied'
+            raise OSError('status failed')
+        with patch.object(gpu_engine.Engine, 'request', fail_status):
+            with self.assertRaisesRegex(OSError, '^status failed; rollback failed: cardwired service operation failed: restore denied$'):
+                d.set_gpu_backend('ebpf', stop_cardwired=True)
+        self.assertEqual(d.notice, 'Backend rollback failed: cardwired service operation failed: restore denied')
+        self.assert_selection(d, 'cardwire', 'smart')
+
+    def test_start_restore_failure_uses_combined_error_and_notice(self):
+        d = self.make_daemon()
+        self.bus.active, self.bus.owner = False, False
+        self.bus.modes = [1]
+        def fail_after_ready():
+            self.bus.service_failure = 'restore denied'
+        with patch.object(gpu_cardwire, 'wait_ready', side_effect=fail_after_ready):
+            with self.assertRaisesRegex(OSError, '^cardwire does not offer Integrated mode on this device; rollback failed: cardwired service operation failed: restore denied$'):
+                d.set_gpu_backend('cardwire', start_cardwired=True)
+        self.assertEqual(d.notice, 'Backend rollback failed: cardwired service operation failed: restore denied')
+        self.assert_selection(d, 'firmware', 'standard')
+
+    def test_state_cardwire_fields_share_one_cached_service_probe(self):
+        for installed, active in [(True, False), (True, True), (False, False)]:
+            with self.subTest(installed=installed, active=active):
+                gpu_cardwire.clear_caches()
+                self.bus.calls.clear()
+                self.bus.active = active
+                with patch.object(gpu_cardwire, 'installed', return_value=installed), \
+                        patch.object(gpu_cardwire.time, 'monotonic', return_value=0):
+                    first, second = gpu.state(), gpu.state()
+                for status in (first, second):
+                    self.assertEqual(status['cardwire_installed'], installed)
+                    self.assertEqual(status['cardwire_active'], active)
+                    self.assertEqual(status['cardwire_available'], installed and active)
+                probes = [args for args, _ in self.bus.calls if args[0] == 'systemctl']
+                self.assertEqual(probes, [['systemctl', 'is-active', '--quiet', 'cardwired.service']] if installed else [])
+
+    def test_state_cardwire_fields_unsupported_and_probe_errors_never_raise(self):
+        with patch.object(gpu, 'supported', return_value=False):
+            status = gpu.state()
+        self.assertFalse(status['cardwire_installed'])
+        self.assertFalse(status['cardwire_active'])
+        self.assertEqual(self.bus.calls, [])
+        for failure in (OSError('probe failed'), subprocess.TimeoutExpired(['systemctl'], 3)):
+            gpu_cardwire.clear_caches()
+            with patch.object(gpu_cardwire, 'service_active', side_effect=failure):
+                status = gpu.state()
+            self.assertTrue(status['cardwire_installed'])
+            self.assertFalse(status['cardwire_active'])
+
+    def test_cli_backend_explicit_service_flags(self):
+        for backend, flag, key in [('ebpf', '--stop-cardwired', 'stop_cardwired'),
+                                   ('cardwire', '--start-cardwired', 'start_cardwired')]:
+            with self.subTest(backend=backend), patch.object(client, 'call', return_value={'backend': backend}) as call, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(client.main(['gpu-backend', backend, flag]), 0)
+                call.assert_called_once_with('set_gpu_backend', backend=backend, timeout=90, **{key: True})
+        self.assertIn('  gpu-backend firmware|ebpf|cardwire [--stop-cardwired|--start-cardwired]\n', client.USAGE)
+
+    def test_cli_backend_rejects_wrong_unknown_or_multiple_flags(self):
+        for backend, extras in [('firmware', ['--stop-cardwired']), ('firmware', ['--start-cardwired']),
+                                ('ebpf', ['--start-cardwired']), ('cardwire', ['--stop-cardwired']),
+                                ('ebpf', ['--unknown']), ('cardwire', ['unexpected']),
+                                ('ebpf', ['--stop-cardwired', '--start-cardwired']),
+                                ('cardwire', ['--start-cardwired', '--start-cardwired'])]:
+            with self.subTest(backend=backend, extras=extras), patch.object(client, 'call') as call, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(client.main(['gpu-backend', backend, *extras]), 1)
+                self.assertEqual(stderr.getvalue(), 'error: invalid gpu-backend option\n')
+                call.assert_not_called()
+
+    def test_stop_flag_missing_installation_keeps_existing_ebpf_path(self):
+        d = self.make_daemon()
+        self.bus.active, self.bus.owner = False, False
+        self.patch(gpu_cardwire, 'installed', return_value=False)
+        original = self.bus.run
+        def absent(args, **kwargs):
+            if args[:2] == ['systemctl', 'show']:
+                self.bus.calls.append((args, kwargs))
+                return subprocess.CompletedProcess(args, 4, '', 'Unit cardwired.service could not be found')
+            return original(args, **kwargs)
+        self.run.side_effect = absent
+        with patch.object(gpu_engine.Engine, 'request', return_value={'policy': 'standard'}), \
+                patch.object(gpu_engine.Engine, 'set_eco') as policy:
+            d.set_gpu_backend('ebpf', stop_cardwired=True)
+        policy.assert_called_once_with(False)
+        self.assertEqual(self.bus.service_changes(), [])
+        self.assert_selection(d, 'ebpf', 'standard')
+
+    def test_state_running_service_with_unreadable_dbus_keeps_active_field(self):
+        with patch.object(gpu_cardwire, '_mode', side_effect=OSError('not ready')):
+            for _ in range(2):
+                status = gpu.state()
+                self.assertTrue(status['cardwire_installed'])
+                self.assertTrue(status['cardwire_active'])
+                self.assertFalse(status['cardwire_available'])
+        self.assertEqual([args for args, _ in self.bus.calls if args[0] == 'systemctl'],
+                         [['systemctl', 'is-active', '--quiet', 'cardwired.service']])
+
+    def test_service_change_invalidates_both_status_caches(self):
+        first = gpu.state()
+        self.assertTrue(first['cardwire_active'])
+        self.assertTrue(first['cardwire_available'])
+        gpu_cardwire.change_service('disable', now=True)
+        stopped = gpu.state()
+        self.assertFalse(stopped['cardwire_active'])
+        self.assertFalse(stopped['cardwire_available'])
+        gpu_cardwire.change_service('enable', now=True)
+        running = gpu.state()
+        self.assertTrue(running['cardwire_active'])
+        self.assertTrue(running['cardwire_available'])
+
+    def test_partial_enable_failure_restores_service_without_releasing_old_helper(self):
+        d = self.make_daemon('ebpf', 'eco')
+        self.bus.active, self.bus.owner = False, False
+        self.bus.service_failure, self.bus.service_error_after_change = 'start denied', True
+        old = gpu_engine.get()
+        with patch.object(old, 'close') as release:
+            with self.assertRaisesRegex(OSError, '^cardwired service operation failed: start denied$'):
+                d.set_gpu_backend('cardwire', start_cardwired=True)
+        release.assert_not_called()
+        self.assert_service(False, False)
+        self.assert_selection(d, 'ebpf', 'eco')
+        self.assertEqual(self.bus.service_changes(), [
+            ['systemctl', 'enable', '--now', 'cardwired.service'],
+            ['systemctl', 'disable', '--now', 'cardwired.service']])
+
+    def test_service_helper_empty_stderr_has_translatable_failure(self):
+        self.run.side_effect = None
+        self.run.return_value = subprocess.CompletedProcess([], 1, '', '')
+        with self.assertRaises(OSError) as raised:
+            gpu_cardwire.change_service('stop')
+        self.assertEqual(str(raised.exception), 'cardwired service operation failed')
+
+    def test_service_helper_timeout_without_stderr_has_translatable_failure(self):
+        self.bus.service_failure = subprocess.TimeoutExpired(['systemctl'], 30)
+        with self.assertRaises(OSError) as raised:
+            gpu_cardwire.change_service('start')
+        self.assertEqual(str(raised.exception), 'cardwired service operation timed out')
+
+    def test_stop_rollback_clears_failed_polls_so_cardwire_is_available_again(self):
+        self.bus.mode, self.bus.unit_file_state = 0, 'enabled'
+        d = self.make_daemon('firmware', 'eco')
+        real = self.bus.run
+        seen = {'armed': False, 'failed': False}
+
+        def run(args, **kwargs):
+            if args[:3] == ['systemctl', 'enable', '--now']:
+                seen['armed'] = True
+            if seen['armed'] and not seen['failed'] and args[0] == 'busctl' and 'get-property' in args:
+                seen['failed'] = True
+                return subprocess.CompletedProcess(args, 1, '', 'not ready yet')
+            return real(args, **kwargs)
+
+        self.run.side_effect = run
+        clock = [100.0]
+        self.patch(gpu_cardwire.time, 'monotonic', side_effect=lambda: clock[0])
+        self.patch(gpu_cardwire.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s))
+        self.patch(gpu_engine.Engine, 'request', side_effect=OSError('status failed'))
+        with self.assertRaisesRegex(OSError, 'status failed'):
+            d.set_gpu_backend('ebpf', stop_cardwired=True)
+        self.assertTrue(seen['failed'])
+        self.assertIsNone(gpu_cardwire._read_failure[1])
+        self.assertTrue(gpu.state()['cardwire_available'])
+        self.assertEqual(self.bus.mode, 0)
+
+    def test_start_flag_never_takes_over_a_service_started_meanwhile(self):
+        d = self.make_daemon('firmware', 'standard')
+        self.bus.active = self.bus.owner = False
+        self.bus.unit_file_state = 'disabled'
+        self.bus.modes = [1]  # Integrated not offered: the selection fails after the probe.
+
+        def state():
+            self.bus.active = self.bus.owner = True
+            return True, False
+
+        self.patch(gpu_cardwire, 'service_state', side_effect=state)
+        with self.assertRaisesRegex(ValueError, 'does not offer Integrated'):
+            d.set_gpu_backend('cardwire', start_cardwired=True)
+        self.assertEqual(self.bus.service_changes(), [])
+        self.assertTrue(self.bus.active)
+        self.assertEqual(d.cfg['gpu_backend'], 'firmware')
+
+    def test_service_state_timeout_is_a_translatable_error(self):
+        self.run.side_effect = subprocess.TimeoutExpired(['systemctl', 'show'], 3)
+        with self.assertRaises(OSError) as raised:
+            gpu_cardwire.service_state()
+        self.assertEqual(str(raised.exception), 'cardwired service operation timed out')
+
+    def test_stop_rollback_names_the_leftover_hybrid_when_cardwired_never_answers(self):
+        self.bus.mode, self.bus.unit_file_state = 0, 'enabled'
+        d = self.make_daemon('firmware', 'eco')
+        real = self.bus.run
+        seen = {'armed': False}
+
+        def run(args, **kwargs):
+            if args[:3] == ['systemctl', 'enable', '--now']:
+                seen['armed'] = True
+            if seen['armed'] and args[0] == 'busctl' and 'get-property' in args:
+                return subprocess.CompletedProcess(args, 1, '', 'not ready yet')
+            return real(args, **kwargs)
+
+        self.run.side_effect = run
+        clock = [100.0]
+        self.patch(gpu_cardwire.time, 'monotonic', side_effect=lambda: clock[0])
+        sleep = self.patch(gpu_cardwire.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s))
+        self.patch(gpu_engine.Engine, 'request', side_effect=OSError('status failed'))
+        with self.assertRaisesRegex(
+                OSError, 'status failed; rollback failed: cardwired did not answer on D-Bus '
+                         'after it was started; cardwire was left in Hybrid'):
+            d.set_gpu_backend('ebpf', stop_cardwired=True)
+        self.assertEqual(sum(c.args[0] for c in sleep.call_args_list), 30)
+        self.assertEqual(d.notice, 'Backend rollback failed: cardwired did not answer on D-Bus '
+                                   'after it was started; cardwire was left in Hybrid')
+        self.assertEqual(self.bus.service_changes()[-1], ['systemctl', 'enable', '--now', 'cardwired.service'])
+        self.assertTrue(self.bus.active)
+        self.assertEqual((self.bus.mode, d.cfg['gpu_backend'], d.cfg['gpu_target']), (1, 'firmware', 'eco'))

@@ -49,7 +49,8 @@ BLUE, GREEN, AMBER, RED = (0, 140, 255), (0, 200, 80), (255, 170, 0), (255, 0, 0
 HEAT_STOPS = ((45, BLUE), (60, GREEN), (75, AMBER), (90, RED))
 # battery charge: red when it is time to plug in, green when full
 BATTERY_STOPS = ((15, RED), (50, AMBER), (100, GREEN))
-GPU_COLORS = {"eco": GREEN, "standard": BLUE, "optimized": AMBER, "ultimate": RED}
+GPU_COLORS = {"eco": GREEN, "standard": BLUE, "optimized": AMBER, "ultimate": RED,
+              "smart": (180, 80, 255)}
 GPU_COLOR_OTHER = AMBER  # a mode this table does not know
 
 MSG_SET = bytes([AURA_ID, 0xB5, 0, 0, 0])

@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from PySide6.QtCore import QThreadPool, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget  # noqa: E402
+from PySide6.QtGui import QFont, QFontMetrics  # noqa: E402
 
 from boreas import i18n  # noqa: E402
 try:
@@ -1069,6 +1070,15 @@ class TestGpuBackendSelection(CardwireIsolation):
 
     def setUp(self):
         super().setUp()
+        unexpected = []
+        def reject_question(*args, **kwargs):
+            unexpected.append((args, kwargs))
+            self.fail("Unexpected GPU confirmation dialog")
+        # Qt may catch callback exceptions; cleanup still fails an unexpected dialog.
+        self.addCleanup(self.assertEqual, unexpected, [])
+        question = patch.object(A.QMessageBox, "question", side_effect=reject_question)
+        self.question = question.start()
+        self.addCleanup(question.stop)
         self.jobs = []
         runner = patch.object(A, "run_async", side_effect=lambda fn, cb=None: self.jobs.append((fn, cb)))
         runner.start()
@@ -1098,6 +1108,195 @@ class TestGpuBackendSelection(CardwireIsolation):
     def checked(self):
         return {key for key, button in self.buttons.items() if button.isChecked()}
 
+    def test_smart_button_and_tray_hidden_without_capability(self):
+        self.render_gpu(has_smart=False)
+        button = next(b for b in self.w.gpu_group.buttons() if b.property("key") == "smart")
+        self.assertTrue(button.isHidden())
+        self.w._build_tray_menu()
+        self.assertNotIn("GPU: " + i18n._("Smart"), [a.text() for a in self.w.tray_menu.actions()])
+
+    def test_optimized_button_and_tray_follow_backend_capability(self):
+        for backend, has_eco, has_optimized, expected in (
+                ("cardwire", True, False, {"eco", "standard", "ultimate"}),
+                ("firmware", True, True, {"eco", "standard", "optimized", "ultimate"}),
+                ("ebpf", True, True, {"eco", "standard", "optimized", "ultimate"}),
+                ("firmware", False, False, {"standard", "ultimate"}),
+                ("ebpf", False, False, {"standard", "ultimate"})):
+            with self.subTest(backend=backend, has_eco=has_eco):
+                self.render_gpu(backend=backend, has_eco=has_eco, has_optimized=has_optimized, has_smart=False)
+                self.w._build_tray_menu()
+                self.assertEqual({b.property("key") for b in self.w.gpu_group.buttons() if not b.isHidden()}, expected)
+                self.assertEqual({a.text() for a in self.w.tray_menu.actions() if a.text().startswith("GPU: ")},
+                                 {"GPU: " + i18n._(dict(A.GPU_LABELS)[key]) for key in expected})
+
+    def test_missing_optimized_capability_uses_legacy_eco_rule_on_button_and_tray(self):
+        for backend in ("firmware", "ebpf", "cardwire"):
+            for has_eco in (False, True):
+                with self.subTest(backend=backend, has_eco=has_eco):
+                    self.w.status["gpu"].pop("has_optimized", None)
+                    self.render_gpu(backend=backend, has_eco=has_eco, has_smart=False)
+                    self.w._build_tray_menu()
+                    expected = {"eco", "standard", "optimized", "ultimate"} if has_eco else {"standard", "ultimate"}
+                    self.assertEqual({b.property("key") for b in self.w.gpu_group.buttons() if not b.isHidden()}, expected)
+                    self.assertEqual({a.text() for a in self.w.tray_menu.actions() if a.text().startswith("GPU: ")},
+                                     {"GPU: " + i18n._(dict(A.GPU_LABELS)[key]) for key in expected})
+
+    def test_optimized_capability_alone_refreshes_button_and_tray(self):
+        for has_optimized in (True, False, True):
+            with self.subTest(has_optimized=has_optimized):
+                self.render_gpu(has_optimized=has_optimized)
+                self.w._build_tray_menu()
+                button = next(b for b in self.w.gpu_group.buttons() if b.property("key") == "optimized")
+                self.assertEqual(button.isHidden(), not has_optimized)
+                self.assertEqual("GPU: " + i18n._("Optimized") in [a.text() for a in self.w.tray_menu.actions()],
+                                 has_optimized)
+
+    def test_smart_button_checked_and_cardwire_line_and_tooltip_named(self):
+        self.w.status["gpu_target"] = "smart"
+        self.render_gpu(backend="cardwire", has_optimized=False, mode="smart", has_smart=True,
+                        engine={"policy": "smart", "power_state": "D3cold"})
+        buttons = {b.property("key"): b for b in self.w.gpu_group.buttons()}
+        self.assertEqual(len(buttons), 5)
+        self.assertEqual({k for k, b in buttons.items() if not b.isHidden()}, {"eco", "standard", "smart", "ultimate"})
+        self.assertFalse(buttons["smart"].isHidden())
+        self.assertEqual(buttons["smart"].text(), i18n._("Smart"))
+        self.assertEqual({k for k, b in buttons.items() if b.isChecked()}, {"smart"})
+        self.assertEqual(buttons["smart"].toolTip(), i18n._(A.GPU_HINTS["smart"]))
+        self.assertEqual(self.w.gpu_label.text(), "cardwire · " + i18n._("Smart") + " · D3cold / ?")
+        self.assertIn("GPU " + i18n._("Smart"), self.w.tray.toolTip())
+        self.w._build_tray_menu()
+        actions = [a for a in self.w.tray_menu.actions() if a.text().startswith("GPU: ")]
+        self.assertEqual(len(actions), 4)
+        self.assertEqual([a.text() for a in actions if a.isChecked()], ["GPU: " + i18n._("Smart")])
+
+    def test_gpu_button_labels_fit_in_every_language_and_visible_combination(self):
+        from boreas.gui import common
+        from boreas.translations import ORDER
+        original_style = qa.styleSheet()
+        self.addCleanup(qa.setStyleSheet, original_style)
+        self.addCleanup(i18n.set_language, "tr")
+        common.apply_theme(qa, "dark")
+        self.w.busy = True
+        self.w.show()
+        for lang in ("en", *ORDER):
+            i18n.set_language(lang)
+            for b in self.w.gpu_group.buttons():
+                b.setText(i18n._(dict(A.GPU_LABELS)[b.property("key")]))
+            combinations = (
+                ("firmware", False, False, False, {"standard", "ultimate"}),
+                ("firmware", True, True, False, {"eco", "standard", "optimized", "ultimate"}),
+                ("ebpf", False, False, False, {"standard", "ultimate"}),
+                ("ebpf", True, True, False, {"eco", "standard", "optimized", "ultimate"}),
+                ("cardwire", True, False, False, {"eco", "standard", "ultimate"}),
+                ("cardwire", True, False, True, {"eco", "standard", "smart", "ultimate"}),
+                # Older daemons can still report all five modes.
+                ("cardwire", True, None, True, {"eco", "standard", "optimized", "smart", "ultimate"}),
+            )
+            for backend, has_eco, has_optimized, has_smart, expected in combinations:
+                with self.subTest(lang=lang, backend=backend, expected=expected):
+                    if has_optimized is None:
+                        self.w.status["gpu"].pop("has_optimized", None)
+                        self.render_gpu(backend=backend, has_eco=has_eco, has_smart=has_smart)
+                    else:
+                        self.render_gpu(backend=backend, has_eco=has_eco, has_optimized=has_optimized, has_smart=has_smart)
+                    visible = [b for b in self.w.gpu_group.buttons() if not b.isHidden()]
+                    self.assertEqual({b.property("key") for b in visible}, expected)
+                    # Check the heavier selected font as well as the normal labels.
+                    for selected in visible:
+                        self.w.status["gpu_target"] = selected.property("key")
+                        self.render_gpu(mode=selected.property("key"))
+                        qa.processEvents()
+                        for b in visible:
+                            # the style sheet draws the checked button at weight 500, which
+                            # b.fontMetrics() does not reflect: measure that weight explicitly
+                            heavy = QFont(b.font())
+                            heavy.setWeight(QFont.Medium)
+                            widest = max(b.fontMetrics().horizontalAdvance(b.text()),
+                                         QFontMetrics(heavy).horizontalAdvance(b.text()))
+                            self.assertLessEqual(widest + 2 * A.u(6), b.width(), f"{lang}: {b.text()}")
+                    neighbours = [self.w.mode_seg.parentWidget().parentWidget(),
+                                  self.w.screen_seg.parentWidget().parentWidget()]
+                    for card in neighbours:
+                        self.assertEqual(self.w.gpu_card.width(), card.width())
+                    row = self.w.gpu_seg.parentWidget()
+                    self.assertGreaterEqual(self.w.gpu_seg.geometry().left(), 0)
+                    self.assertLessEqual(self.w.gpu_seg.geometry().right(), row.width())
+
+    def test_smart_labels_remain_smart_on_button_tray_and_info_in_every_language(self):
+        from boreas.translations import ORDER
+        self.addCleanup(i18n.set_language, "tr")
+        for lang in ("en", *ORDER):
+            with self.subTest(lang=lang):
+                i18n.set_language(lang)
+                self.w.status["gpu_target"] = "smart"
+                button = next(b for b in self.w.gpu_group.buttons() if b.property("key") == "smart")
+                button.setText(i18n._("Smart"))
+                self.render_gpu(backend="cardwire", has_optimized=False, mode="smart", has_smart=True,
+                                engine={"policy": "smart", "power_state": "D3cold"})
+                self.w._build_tray_menu()
+                self.assertEqual(button.text(), "Smart")
+                self.assertEqual(self.w.gpu_label.text(), "cardwire · Smart · D3cold / ?")
+                self.assertIn("GPU Smart", self.w.tray.toolTip())
+                self.assertIn("GPU: Smart", [a.text() for a in self.w.tray_menu.actions()])
+
+    def test_smart_target_with_standard_mode_checks_only_standard(self):
+        self.w.status["gpu_target"] = "smart"
+        self.render_gpu(backend="cardwire", has_optimized=False, mode="standard", has_smart=True)
+        self.assertEqual({b.property("key") for b in self.w.gpu_group.buttons() if b.isChecked()}, {"standard"})
+
+    def test_eco_target_with_smart_mode_checks_only_smart(self):
+        self.w.status["gpu_target"] = "eco"
+        self.render_gpu(backend="cardwire", has_optimized=False, mode="smart", has_smart=True)
+        self.assertEqual({b.property("key") for b in self.w.gpu_group.buttons() if b.isChecked()}, {"smart"})
+
+    def test_stale_optimized_target_with_smart_mode_hides_optimized_and_checks_smart(self):
+        self.w.status["gpu_target"] = "optimized"
+        self.render_gpu(backend="cardwire", has_optimized=False, mode="smart", has_smart=True)
+        self.assertEqual({b.property("key") for b in self.w.gpu_group.buttons() if b.isChecked()}, {"smart"})
+        button = next(b for b in self.w.gpu_group.buttons() if b.property("key") == "optimized")
+        self.assertTrue(button.isHidden())
+        self.w._build_tray_menu()
+        actions = [a for a in self.w.tray_menu.actions() if a.text().startswith("GPU: ")]
+        self.assertNotIn("GPU: " + i18n._("Optimized"), [a.text() for a in actions])
+        self.assertEqual([a.text() for a in actions if a.isChecked()], ["GPU: " + i18n._("Smart")])
+
+    def test_held_smart_click_stays_checked_until_reply_and_fresh_status(self):
+        self.w.status["gpu_target"] = "standard"
+        self.render_gpu(backend="cardwire", has_optimized=False, mode="standard", has_smart=True)
+        smart = next(b for b in self.w.gpu_group.buttons() if b.property("key") == "smart")
+        smart.click()
+        self.render_gpu(mode="standard")
+        self.assertEqual({b.property("key") for b in self.w.gpu_group.buttons() if b.isChecked()}, {"smart"})
+        self.jobs.pop(0)[1]({})
+        self.assertEqual({b.property("key") for b in self.w.gpu_group.buttons() if b.isChecked()}, {"smart"})
+        self.jobs.pop(0)[1]({**self.w.status, "gpu_target": "smart", "gpu": {**self.w.status["gpu"], "mode": "smart"}})
+        self.assertEqual({b.property("key") for b in self.w.gpu_group.buttons() if b.isChecked()}, {"smart"})
+        self.assertEqual(self.w.hold, {})
+
+    def test_smart_capability_refreshes_tray_menu_and_button_visibility(self):
+        self.render_gpu(backend="cardwire", has_optimized=False, has_smart=False)
+        self.w._build_tray_menu()
+        smart = "GPU: " + i18n._("Smart")
+        self.assertNotIn(smart, [a.text() for a in self.w.tray_menu.actions()])
+        self.render_gpu(has_smart=True)
+        self.w._build_tray_menu()
+        self.assertIn(smart, [a.text() for a in self.w.tray_menu.actions()])
+        button = next(b for b in self.w.gpu_group.buttons() if b.property("key") == "smart")
+        self.assertFalse(button.isHidden())
+        self.render_gpu(has_smart=False)
+        self.w._build_tray_menu()
+        self.assertNotIn(smart, [a.text() for a in self.w.tray_menu.actions()])
+        self.assertTrue(button.isHidden())
+
+    def test_smart_button_and_tray_send_existing_set_gpu_command(self):
+        self.render_gpu(backend="cardwire", has_optimized=False, has_smart=True)
+        self.w._build_tray_menu()
+        smart = next(a for a in self.w.tray_menu.actions() if a.text() == "GPU: " + i18n._("Smart"))
+        with patch.object(A, "call", return_value={}) as call:
+            smart.trigger()
+            self.jobs.pop(0)[0]()
+        call.assert_called_once_with("set_gpu", timeout=90, target="smart")
+
     def test_firmware_only_hides_the_row_and_divider(self):
         self.render_gpu()
         self.assertEqual(self.shown(), {"firmware"})
@@ -1117,9 +1316,12 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.assertFalse(self.w.gpu_backend_row.isHidden())
         self.assertFalse(self.w.gpu_backend_div.isHidden())
 
-    def test_both_engines_available_shows_all_three(self):
+    def test_running_cardwired_keeps_ebpf_visible_and_selected_ebpf_shows_all_three(self):
         self.render_gpu(ebpf_available=True, cardwire_available=True)
         self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
+        self.render_gpu(backend="ebpf", ebpf_available=True, cardwire_available=True)
+        self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
+        self.render_gpu(backend="firmware")
         self.render_gpu(ebpf_available=False, cardwire_available=False)
         self.assertEqual(self.shown(), {"firmware"})
         self.assertTrue(self.w.gpu_backend_row.isHidden())
@@ -1137,7 +1339,7 @@ class TestGpuBackendSelection(CardwireIsolation):
     def test_cardwire_selected_and_status_includes_engine_and_users(self):
         engine = {"policy": "eco", "power_state": "D3cold", "runtime_status": "suspended",
                   "cardwire_mode": 1, "users": ["systemd(1)", "steam(4000)"]}
-        self.render_gpu(backend="cardwire", engine=engine)
+        self.render_gpu(backend="cardwire", has_optimized=False, engine=engine)
         self.assertEqual(self.checked(), {"cardwire"})
         self.assertEqual(self.w.gpu_label.text(), "cardwire · eco · D3cold / suspended · 1 süreç dGPU'yu kullanıyor")
         self.assertEqual(self.w.gpu_label.toolTip(), "systemd(1), steam(4000)")
@@ -1145,6 +1347,29 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.w.render()
         self.assertEqual(self.w.gpu_label.text(), "cardwire · eco · D3cold / suspended")
         self.assertEqual(self.w.gpu_label.toolTip(), "")
+
+    def test_smart_hides_the_process_count_but_standard_keeps_it(self):
+        engine = {"policy": "smart", "power_state": "D3cold", "runtime_status": "suspended",
+                  "cardwire_mode": 3, "users": ["kwin_wayland(1550)", "steam(6006)"]}
+        self.render_gpu(backend="cardwire", has_optimized=False, has_smart=True, mode="smart", engine=engine)
+        self.assertEqual(self.w.gpu_label.text(), "cardwire · Smart · D3cold / suspended")
+        self.assertEqual(self.w.gpu_label.toolTip(), "")
+        engine["policy"] = "standard"
+        self.render_gpu(mode="standard")
+        self.assertEqual(self.w.gpu_label.text(),
+                         "cardwire · standard · D3cold / suspended · 2 süreç dGPU'yu kullanıyor")
+        self.assertEqual(self.w.gpu_label.toolTip(), "kwin_wayland(1550), steam(6006)")
+
+    def test_gpu_buttons_keep_smart_next_to_standard_and_ultimate_last(self):
+        def order():
+            layout = self.w.gpu_seg.layout()
+            keys = [layout.itemAt(i).widget().property("key") for i in range(layout.count()) if layout.itemAt(i).widget()]
+            hidden = {b.property("key") for b in self.w.gpu_group.buttons() if b.isHidden()}
+            return [k for k in keys if k and k not in hidden]
+        self.render_gpu(backend="cardwire", has_eco=True, has_optimized=False, has_smart=True)
+        self.assertEqual(order(), ["eco", "standard", "smart", "ultimate"])
+        self.render_gpu(backend="firmware", has_eco=True, has_optimized=True, has_smart=False)
+        self.assertEqual(order(), ["eco", "standard", "optimized", "ultimate"])
 
     def test_click_cardwire_sends_backend_command(self):
         self.render_gpu(cardwire_available=True)
@@ -1188,12 +1413,31 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.assertEqual(self.checked(), {"firmware"})
         self.assertEqual(self.w.hold, {})
 
+    def test_ebpf_is_offered_while_cardwired_runs_when_available_or_selected(self):
+        for backend in ("cardwire", "firmware"):
+            for ebpf_available in (True, False):
+                with self.subTest(backend=backend, ebpf_available=ebpf_available):
+                    self.render_gpu(backend=backend, has_optimized=backend == "firmware",
+                                    ebpf_available=ebpf_available, cardwire_available=True)
+                    expected = {"firmware", "cardwire"} | ({"ebpf"} if ebpf_available else set())
+                    self.assertEqual(self.shown(), expected)
+        # cardwired stopped: eBPF can be selected again from either backend
+        self.render_gpu(backend="cardwire", has_optimized=False, ebpf_available=True, cardwire_available=False)
+        self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
+        self.render_gpu(backend="firmware", has_optimized=True, ebpf_available=True, cardwire_available=False)
+        self.assertEqual(self.shown(), {"firmware", "ebpf"})
+        # eBPF already selected: its button never disappears
+        self.render_gpu(backend="ebpf", has_optimized=True, ebpf_available=True, cardwire_available=True)
+        self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
+
     def test_firmware_and_ebpf_clicks_send_their_backend_keys(self):
         for backend in ("firmware", "ebpf"):
             with self.subTest(backend=backend):
                 self.w.hold.clear()
                 self.jobs.clear()
-                self.render_gpu(backend="cardwire", ebpf_available=True, cardwire_available=True)
+                # eBPF is only on offer from cardwire once cardwired has stopped
+                self.render_gpu(backend="cardwire", has_optimized=False, ebpf_available=True,
+                                cardwire_available=backend != "ebpf")
                 self.buttons[backend].click()
                 self.assertEqual(self.checked(), {backend})
                 self.assertEqual(len(self.jobs), 1)
@@ -1220,7 +1464,7 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.assertEqual(self.w.gpu_label.text(), "cardwire · standard · D0 / active")
 
     def test_cardwire_backend_error_is_translated(self):
-        self.render_gpu(backend="cardwire",
+        self.render_gpu(backend="cardwire", has_optimized=False,
                         backend_error="cardwire is not running: install it and enable cardwired.service")
         self.assertEqual(self.w.gpu_label.text(), "cardwire çalışmıyor: kurun ve cardwired.service'i etkinleştirin")
 
@@ -1232,6 +1476,92 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.assertEqual(self.buttons["ebpf"].toolTip(), "Boreas'ın dahili motoru: yeniden başlatmadan Eco")
         self.assertEqual(self.buttons["cardwire"].toolTip(),
                          "Kurulu cardwire servisini kullanır: yeniden başlatmadan Eco")
+
+
+    def test_installed_stopped_cardwire_button_is_offered(self):
+        self.render_gpu(cardwire_installed=True, cardwire_active=False, cardwire_available=False)
+        self.assertEqual(self.shown(), {'firmware', 'cardwire'})
+        self.assertFalse(self.w.gpu_backend_row.isHidden())
+        self.assertFalse(self.w.gpu_backend_div.isHidden())
+
+    def test_ebpf_stays_visible_with_active_cardwired_from_both_backends(self):
+        for backend in ('firmware', 'cardwire'):
+            with self.subTest(backend=backend):
+                self.render_gpu(backend=backend, ebpf_available=True, cardwire_available=True,
+                                cardwire_installed=True, cardwire_active=True)
+                self.assertEqual(self.shown(), {'firmware', 'ebpf', 'cardwire'})
+        self.question.assert_not_called()
+
+    def assert_confirmation(self, backend, answer):
+        previous = 'cardwire' if backend == 'ebpf' else 'ebpf'
+        self.render_gpu(backend=previous, ebpf_available=True, cardwire_installed=True,
+                        cardwire_active=backend == 'ebpf', cardwire_available=backend == 'ebpf')
+        self.question.side_effect = None
+        self.question.return_value = answer
+        self.buttons[backend].click()
+        text = ('The eBPF engine cannot run together with cardwired. Boreas will stop and disable the cardwired service. Continue?'
+                if backend == 'ebpf' else
+                'cardwired is not running. Boreas will enable and start the cardwired service. Continue?')
+        self.question.assert_called_once_with(self.w, i18n._('GPU engine'), i18n._(text))
+        if answer == A.QMessageBox.Yes:
+            self.assertEqual(len(self.jobs), 1)
+            self.assertEqual(self.checked(), {backend})
+            self.assertEqual(self.w.hold['gpu_backend'][0], backend)
+            with patch.object(A, 'call', return_value={}) as call:
+                self.jobs[0][0]()
+            flags = {'stop_cardwired': True} if backend == 'ebpf' else {'start_cardwired': True}
+            call.assert_called_once_with('set_gpu_backend', timeout=90, backend=backend, **flags)
+        else:
+            self.assertEqual(self.jobs, [])
+            self.assertEqual(self.w.hold, {})
+            self.assertEqual(self.checked(), {previous})
+
+    def test_ebpf_confirmation_yes_sends_stop_flag(self):
+        self.assert_confirmation('ebpf', A.QMessageBox.Yes)
+
+    def test_ebpf_confirmation_no_restores_previous_selection(self):
+        self.assert_confirmation('ebpf', A.QMessageBox.No)
+
+    def test_ebpf_confirmation_closed_sends_nothing(self):
+        self.assert_confirmation('ebpf', A.QMessageBox.Cancel)
+
+    def test_cardwire_confirmation_yes_sends_start_flag(self):
+        self.assert_confirmation('cardwire', A.QMessageBox.Yes)
+
+    def test_cardwire_confirmation_no_restores_previous_selection(self):
+        self.assert_confirmation('cardwire', A.QMessageBox.No)
+
+    def test_cardwire_confirmation_closed_sends_nothing(self):
+        self.assert_confirmation('cardwire', A.QMessageBox.Cancel)
+
+    def test_firmware_click_with_service_state_never_confirms_or_sends_flags(self):
+        for previous in ('ebpf', 'cardwire'):
+            for active in (True, False):
+                with self.subTest(previous=previous, active=active):
+                    self.jobs.clear()
+                    self.w.hold.clear()
+                    self.render_gpu(backend=previous, ebpf_available=True, cardwire_installed=True,
+                                    cardwire_active=active, cardwire_available=active)
+                    self.assertEqual(self.shown(), {'firmware', 'ebpf', 'cardwire'})
+                    self.buttons['firmware'].click()
+                    with patch.object(A, 'call', return_value={}) as call:
+                        self.jobs[0][0]()
+                    call.assert_called_once_with('set_gpu_backend', timeout=90, backend='firmware')
+        self.question.assert_not_called()
+
+    def test_available_cardwire_and_inactive_service_ebpf_clicks_have_no_flags(self):
+        for backend in ('ebpf', 'cardwire'):
+            with self.subTest(backend=backend):
+                self.jobs.clear()
+                self.w.hold.clear()
+                self.render_gpu(backend='firmware', ebpf_available=True, cardwire_installed=True,
+                                cardwire_active=backend == 'cardwire', cardwire_available=True)
+                self.assertEqual(self.shown(), {'firmware', 'ebpf', 'cardwire'})
+                self.buttons[backend].click()
+                with patch.object(A, 'call', return_value={}) as call:
+                    self.jobs[0][0]()
+                call.assert_called_once_with('set_gpu_backend', timeout=90, backend=backend)
+        self.question.assert_not_called()
 
 
 class TestAuraSecondColor(CardwireIsolation):

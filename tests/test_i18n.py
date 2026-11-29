@@ -192,7 +192,7 @@ class TestLookup(unittest.TestCase):
                 self.assertNotEqual(i18n.tr_msg(text), text, f"{lang}: {text}")
 
     def test_cardwire_transition_guidance_and_nested_errors_are_translated(self):
-        stop = "Stop cardwired first (sudo systemctl disable --now cardwired), then select the eBPF engine"
+        stop = "Stop cardwired first (sudo systemctl disable --now cardwired), then select the eBPF engine, or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)"
         suffix = "; to return to the eBPF engine stop cardwired first"
         error = "cardwire D-Bus request failed: Invalid cardwire D-Bus response"
         for lang in ORDER:
@@ -225,10 +225,58 @@ class TestLookup(unittest.TestCase):
                     self.assertEqual(i18n.tr_msg("Could not change the GPU mode: " + text),
                                      i18n._("Could not change the GPU mode: {error}").format(error=translated))
 
+    def test_optimized_cardwire_refusal_and_fallback_translated_in_every_language(self):
+        reason = "Optimized is not available with the cardwire backend"
+        self.assertIn(reason, MESSAGES)
+        self.assertEqual(set(MESSAGES[reason]), set(ORDER))
+        for lang in ORDER:
+            with self.subTest(lang=lang):
+                i18n.set_language(lang)
+                translated = MESSAGES[reason][lang]
+                self.assertTrue(translated.strip())
+                self.assertNotEqual(translated, reason)
+                self.assertEqual(i18n.tr_msg(reason), translated)
+                self.assertEqual(i18n.tr_msg(reason + ". The GPU mode was set to Standard."),
+                                 i18n._("{reason}. The GPU mode was set to Standard.").format(reason=translated))
+                self.assertNotIn(chr(0x2014), translated)
+                self.assertFalse(any(chr(c) in translated for c in range(0x2190, 0x2200)))
+
+    def test_smart_strings_translated_in_every_language(self):
+        shown = ("cardwire decides per app: the dGPU stays off until an app is allowed in cardwire",
+                 "A display is connected to the dGPU; refusing Smart", "Smart mode needs the cardwire backend",
+                 "cardwire does not offer Smart mode on this device")
+        for text in shown:
+            self.assertIn(text, MESSAGES)
+            self.assertEqual(set(MESSAGES[text]), set(ORDER))
+            for lang in ORDER:
+                with self.subTest(text=text, lang=lang):
+                    i18n.set_language(lang)
+                    translated = MESSAGES[text][lang]
+                    self.assertTrue(translated.strip())
+                    self.assertNotEqual(translated, text)
+                    self.assertEqual(i18n.tr_msg(text), translated)
+                    self.assertNotIn(chr(0x2014), translated)
+                    self.assertFalse(any(chr(c) in translated for c in range(0x2190, 0x2200)))
+        for lang in ORDER:
+            i18n.set_language(lang)
+            reason = "Smart mode needs the cardwire backend"
+            self.assertEqual(i18n.tr_msg(reason + ". The GPU mode was set to Standard."),
+                             i18n._("{reason}. The GPU mode was set to Standard.").format(reason=i18n._(reason)))
+
+    def test_smart_mode_name_is_untranslated_in_every_language(self):
+        self.assertEqual(set(MESSAGES["Smart"]), set(ORDER))
+        for lang in ("en", *ORDER):
+            with self.subTest(lang=lang):
+                i18n.set_language(lang)
+                self.assertEqual(i18n._("Smart"), "Smart")
+                self.assertEqual(i18n.tr_msg("Smart"), "Smart")
+                if lang != "en":
+                    self.assertEqual(MESSAGES["Smart"][lang], "Smart")
+
     def test_cardwire_saved_mode_and_startup_guidance_in_all_languages(self):
         shown = ["cardwired is starting; try again in a few seconds",
                  "cardwire will block the dGPU again at its next start: start cardwired so Boreas can switch it to Hybrid, or disable it (sudo systemctl disable cardwired)",
-                 "Choose Standard in Boreas first, then stop cardwired (sudo systemctl disable --now cardwired) and select the eBPF engine"]
+                 "Choose Standard in Boreas first, then stop cardwired (sudo systemctl disable --now cardwired) and select the eBPF engine, or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)"]
         source = ""
         for path in ("boreas/gpu_cardwire.py", "boreas/daemon.py"):
             with open(os.path.join(ROOT, path), encoding="utf-8") as stream:
@@ -268,6 +316,38 @@ class TestLookup(unittest.TestCase):
         self.assertEqual(i18n.mode_name({"id": 2, "name": "Silent", "builtin": True}), "Silencioso")
         self.assertEqual(i18n.mode_name({"id": 3, "name": "Özel 1", "builtin": False}), "Personalizado 1")
         self.assertEqual(i18n.mode_name({"id": 4, "name": "Oyun", "builtin": False}), "Oyun")
+
+    def test_confirmed_backend_switch_messages_in_every_language(self):
+        shown = (
+            "The eBPF engine cannot run together with cardwired. Boreas will stop and disable the cardwired service. Continue?",
+            "cardwired is not running. Boreas will enable and start the cardwired service. Continue?",
+            "Choose Standard in Boreas first, then stop cardwired (sudo systemctl disable --now cardwired) and select the eBPF engine, or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)",
+            "Stop cardwired first (sudo systemctl disable --now cardwired), then select the eBPF engine, or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)",
+            "cardwire is not running: install it and enable cardwired.service, or let Boreas start it (boreasctl gpu-backend cardwire --start-cardwired)",
+            "cardwired did not answer on D-Bus after it was started",
+            "cardwired is still running after Boreas stopped it",
+            "cardwired service operation failed",
+            "cardwired service operation timed out",
+            "cardwired service operation failed: {error}",
+            "cardwired service operation timed out: {error}",
+            "Invalid cardwired service operation",
+            "error: invalid gpu-backend option")
+        for text in shown:
+            self.assertIn(text, MESSAGES)
+            self.assertEqual(set(MESSAGES[text]), set(ORDER))
+            commands = re.findall(r"\((sudo systemctl [^)]+|boreasctl [^)]+)\)", text)
+            for lang in ORDER:
+                with self.subTest(text=text, lang=lang):
+                    i18n.set_language(lang)
+                    translated = MESSAGES[text][lang]
+                    self.assertTrue(translated.strip())
+                    self.assertNotEqual(translated, text)
+                    self.assertEqual(fields(translated), fields(text))
+                    self.assertEqual(i18n.tr_msg(text), translated)
+                    for command in commands:
+                        self.assertIn(command, translated)
+                    self.assertNotIn(chr(0x2014), translated)
+                    self.assertFalse(any(chr(c) in translated for c in range(0x2190, 0x2200)))
 
 
 class TestNoLongDashes(unittest.TestCase):

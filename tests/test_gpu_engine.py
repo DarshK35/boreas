@@ -26,6 +26,7 @@ class CardwireIsolation(unittest.TestCase):
         self.addCleanup(subprocess_patch.stop)
         for obj, name, value in ((gpu_cardwire, "installed", lambda: False),
                                   (gpu_cardwire, "_available_cache", (float("-inf"), False)),
+                                  (gpu_cardwire, "_active_cache", (float("-inf"), False)),
                                   (gpu_cardwire, "_read_failure", (float("-inf"), None)),
                                   (gpu_engine, "_instance", None),
                                   (gpu_engine, "_config_backend", "firmware")):

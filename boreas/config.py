@@ -115,10 +115,13 @@ def sanitize_settings(data: dict) -> None:
     for key in ("mode", "mode_ac", "mode_battery"):
         if not _int(data[key]) or str(data[key]) not in data["modes"]:
             data[key] = DEFAULT[key]
-    if data["gpu_target"] not in ("eco", "standard", "optimized", "ultimate"):
-        data["gpu_target"] = None
     if data["gpu_backend"] not in ("firmware", "ebpf", "cardwire"):
         data["gpu_backend"] = "firmware"
+    # Match gpu_engine.backend() without importing the engine into config.
+    backend = os.environ.get("BOREAS_GPU_BACKEND", data["gpu_backend"])
+    if (data["gpu_target"] not in ("eco", "standard", "optimized", "ultimate", "smart")
+            or (data["gpu_target"] == "smart" and backend != "cardwire")):
+        data["gpu_target"] = None
     for key in ("charge_limit", "kbd_brightness", "overdrive"):
         if not _int(data[key]):
             data[key] = None

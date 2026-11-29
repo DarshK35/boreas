@@ -1,10 +1,11 @@
-"""GPU modes: Eco / Standard / Optimized / Ultimate.
+"""GPU modes: Eco / Standard / Optimized / Ultimate / Smart.
 
 Mapping:
   Ultimate  = gpu_mux_mode 0 (display wired straight to the dGPU, needs a reboot)
   Standard  = gpu_mux_mode 1, dgpu_disable 0
   Eco       = gpu_mux_mode 1, dgpu_disable 1
   Optimized = Standard on AC, Eco on battery
+  Smart     = cardwire decides which apps may use the dGPU
 
 Writing dgpu_disable while the driver is still bound can freeze the system, so the
 NVIDIA modules are unloaded and the PCI device is removed first. If the modules are in
@@ -26,6 +27,7 @@ import time
 from . import hw, gpu_engine, gpu_cardwire
 
 ECO, STANDARD, ULTIMATE, OPTIMIZED = "eco", "standard", "ultimate", "optimized"
+SMART = "smart"
 NV_MODULES = ("nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia")
 # NVIDIA services that keep the dGPU open: stopped before Eco, started again when leaving Eco
 NV_SERVICES = ("nvidia-persistenced.service", "nvidia-powerd.service")
@@ -84,16 +86,35 @@ def state() -> dict:
     # Both engines can hide the dGPU's sysfs files in Eco. Selection itself keeps Eco
     # available, while the embedded helper's availability remains a separate probe.
     capable = gpu_engine.selected() or eco_capable(eco_v)
+    has_eco = capable and (eco is not None or gpu_engine.selected())
     ebpf = gpu_engine.backend() == "ebpf" or eco_capable(eco_v) or amd_ebpf_supported()
+    cardwire_available = cardwire_installed = cardwire_active = False
+    if supported():
+        try:
+            cardwire_installed = gpu_cardwire.installed()
+            cardwire_available = gpu_cardwire.available()
+            cardwire_active = cardwire_installed and gpu_cardwire.cached_service_active()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    has_smart = False
+    if gpu_engine.backend() == "cardwire" and cardwire_available:
+        try:
+            has_smart = 3 in gpu_engine.get().available_modes(fresh=False)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     return {
         "mode": mode,
         "mux": mux_v,
         "dgpu_disable": eco_v,
         "has_mux": mux is not None,
         # Engine Eco never writes dgpu_disable, so it does not need the attribute.
-        "has_eco": capable and (eco is not None or gpu_engine.selected()),
+        "has_eco": has_eco,
+        "has_optimized": has_eco and gpu_engine.backend() != "cardwire",
+        "has_smart": has_smart,
         "ebpf_available": ebpf and os.path.isfile(gpu_engine.helper_path()),
-        "cardwire_available": gpu_cardwire.available() if supported() else False,
+        "cardwire_available": cardwire_available,
+        "cardwire_installed": cardwire_installed,
+        "cardwire_active": cardwire_active,
         "backend": gpu_engine.backend(),
         "backend_error": engine_error,
         "engine": engine,

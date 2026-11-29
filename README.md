@@ -180,7 +180,7 @@ If you hand the power profile back to the desktop (above), turn off KDE's per-AC
 boreas                 # UI (tray)
 boreasctl status
 boreasctl mode turbo   # silent | balanced | turbo | next | prev | <id> (custom modes; ids in `boreasctl status`)
-boreasctl gpu eco      # eco | standard | optimized | ultimate
+boreasctl gpu eco      # eco | standard | optimized | ultimate | smart (cardwire backend only; no optimized there)
 boreasctl charge 80
 boreasctl cputemp 85   # active mode; default = firmware default
 boreasctl cpufloor 45  # the target never lowers SPL below 45 W; min = firmware minimum
@@ -325,20 +325,30 @@ sudo pacman -S cardwire
 sudo systemctl enable --now cardwired
 ```
 
-Boreas does not install, mask or start `cardwired`. In the **GPU mode** card, the **GPU engine** row
-offers **Firmware / eBPF / cardwire**. The cardwire choice appears when the service is running and
-accessible; an existing selection stays visible if the service stops. Select it there, or run:
+Boreas never installs or masks `cardwired`, and it stops or starts the service only after you confirm.
+In the **GPU mode** card, the **GPU engine** row offers **Firmware / eBPF / cardwire**. The cardwire
+choice appears when cardwire is installed. The eBPF engine and `cardwired` cannot block the same dGPU
+together, so switching between them asks first: choosing eBPF while `cardwired` is running stops and
+disables the service, and choosing cardwire while it is stopped enables and starts it. If the switch
+fails, Boreas puts the service and the previous engine back. Choosing Firmware never touches the
+service. Select cardwire there, or run:
 
 ```bash
-boreasctl gpu-backend cardwire
+boreasctl gpu-backend cardwire                    # cardwired already running
+boreasctl gpu-backend cardwire --start-cardwired  # also enable and start cardwired
+boreasctl gpu-backend ebpf --stop-cardwired       # back to eBPF: stop and disable cardwired
 ```
 
-The choice is saved in `/etc/boreas/config.json`. Eco maps to cardwire Integrated, Standard to Hybrid.
-For Optimized, Boreas selects Hybrid on AC and Integrated on battery. Keep cardwire's own automatic
-battery and external-display switching off; both are off by default. Ultimate still uses the firmware
+The choice is saved in `/etc/boreas/config.json`. With this backend the GPU mode card shows
+cardwire's modes: Eco maps to cardwire Integrated, Standard to Hybrid, and Smart to cardwire's Smart.
+In Smart, Boreas switches cardwire to Smart and then leaves the decisions to cardwire: in cardwire 0.12
+the dGPU stays off until you allow an app in cardwire (its app list, or `cardwire launch <program>`).
+Optimized is not shown with this backend. For the same behaviour use cardwire's own setting,
+`cardwire config battery-auto-switch`; a saved Optimized becomes Standard when you select cardwire.
+Ultimate still uses the firmware
 MUX path and requires a reboot. cardwire manages `nvidia-powerd` for this backend; Boreas leaves it alone.
 
-Tested with cardwire 0.12.3 on a ROG Strix G713PV: Eco, Standard, Optimized switching on battery, leaving the backend and a reboot in Eco work. Mode changes,
+Tested with cardwire 0.12.3 on a ROG Strix G713PV: Eco, Standard, Smart, leaving the backend and a reboot in Eco or Smart work. Mode changes,
 switching back to eBPF or firmware, startup, shutdown, limits and the full test status are in
 [docs/gpu-engine.md](docs/gpu-engine.md#cardwire-backend-d-bus).
 

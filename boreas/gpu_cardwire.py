@@ -13,6 +13,7 @@ import time
 from . import hw
 
 SERVICE = "org.opengamingcollective.cardwire"
+UNIT = "cardwired.service"
 ROOT = "/org/opengamingcollective/cardwire"
 MODE = SERVICE + ".Mode"
 GPU = SERVICE + ".Gpu"
@@ -21,11 +22,14 @@ WRITE_TIMEOUT = 30
 READ_RETRY = 30
 USERS_CACHE = 5
 USERS_SCAN_BUDGET = 1.5
+AVAILABLE_MODES_CACHE = 60
 _available_cache = (float("-inf"), False)
+_active_cache = (float("-inf"), False)
+_available_modes_cache = (float("-inf"), None)
 _read_failure = (float("-inf"), None)
 
 
-def _busctl(*args, write=False, typed=False):
+def _busctl(*args, write=False, typed=False, record_failure=True):
     global _read_failure
     try:
         result = subprocess.run(["busctl", "--system", "--json=short", *args],
@@ -46,7 +50,7 @@ def _busctl(*args, write=False, typed=False):
             error = OSError(f"cardwire D-Bus request failed: {detail}" if detail else
                             "cardwire D-Bus request failed")
     if error is not None:
-        if not write:
+        if not write and record_failure:
             _read_failure = (time.monotonic(), error)
         raise error
     if not write:
@@ -60,18 +64,92 @@ def _busctl(*args, write=False, typed=False):
 
 
 def service_active():
-    return subprocess.run(["systemctl", "is-active", "--quiet", "cardwired.service"],
+    return subprocess.run(["systemctl", "is-active", "--quiet", UNIT],
                           capture_output=True, text=True, timeout=READ_TIMEOUT).returncode == 0
 
 
+def cached_service_active(fresh=False):
+    """Share the service probe with available() during status polling."""
+    global _active_cache
+    now = time.monotonic()
+    if fresh or now - _active_cache[0] >= 10:
+        try:
+            active = installed() and service_active()
+        except (OSError, subprocess.SubprocessError):
+            active = False
+        _active_cache = (now, active)
+    return _active_cache[1]
+
+
+def change_service(verb, now=False):
+    """Control only the fixed cardwire unit, on explicit daemon requests."""
+    if verb not in ("enable", "disable", "start", "stop") or (now and verb not in ("enable", "disable")):
+        raise ValueError("Invalid cardwired service operation")
+    args = ["systemctl", verb, *(["--now"] if now else []), UNIT]
+    try:
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            detail = exc.stderr or ""
+            if isinstance(detail, bytes):
+                detail = detail.decode(errors="replace")
+            detail = detail.strip()
+            raise OSError(f"cardwired service operation timed out: {detail}" if detail else
+                          "cardwired service operation timed out") from exc
+        except OSError as exc:
+            detail = str(exc).strip()
+            raise OSError(f"cardwired service operation failed: {detail}" if detail else
+                          "cardwired service operation failed") from exc
+        if result.returncode:
+            detail = result.stderr.strip()
+            raise OSError(f"cardwired service operation failed: {detail}" if detail else
+                          "cardwired service operation failed")
+    finally:
+        clear_caches()
+
+
+def service_state():
+    """Return the active and enabled state before a service transaction."""
+    try:
+        active = service_active()
+        if not active and not installed():
+            return False, False
+        result = subprocess.run(["systemctl", "show", "-p", "ActiveState,UnitFileState",
+                                 "-p", "SubState", UNIT],
+                                capture_output=True, text=True, timeout=READ_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise OSError("cardwired service operation timed out") from exc
+    if result.returncode:
+        detail = result.stderr.strip()
+        raise OSError(f"cardwired service operation failed: {detail}" if detail else
+                      "cardwired service operation failed")
+    state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    return active, state.get("UnitFileState") == "enabled"
+
+
+def wait_ready(timeout=15):
+    """Wait a bounded interval for both systemd and the D-Bus Mode property."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if service_active() and _mode() in (0, 1, 2, 3):
+                return
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    raise OSError("cardwired did not answer on D-Bus after it was started")
+
+
 def installed():
-    return any(os.path.exists(path + "/cardwired.service") for path in
+    return any(os.path.exists(path + "/" + UNIT) for path in
                ("/usr/lib/systemd/system", "/etc/systemd/system", "/lib/systemd/system"))
 
 
 def clear_caches():
-    global _available_cache, _read_failure
+    global _available_cache, _active_cache, _available_modes_cache, _read_failure
     _available_cache = (float("-inf"), False)
+    _active_cache = (float("-inf"), False)
+    _available_modes_cache = (float("-inf"), None)
     _read_failure = (float("-inf"), None)
 
 
@@ -80,7 +158,7 @@ def release_required():
     if service_active():
         return True
     result = subprocess.run(["systemctl", "show", "-p", "ActiveState,UnitFileState",
-                             "-p", "SubState", "cardwired.service"],
+                             "-p", "SubState", UNIT],
                             capture_output=True, text=True, timeout=READ_TIMEOUT)
     state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     if (state.get("ActiveState") in ("activating", "reloading")
@@ -127,7 +205,9 @@ def _mode():
 
 def available(fresh=False) -> bool:
     """A running service with a readable Mode; failed probes never escape to callers."""
-    global _available_cache, _read_failure
+    global _available_cache, _available_modes_cache, _read_failure
+    if fresh:
+        _available_modes_cache = (float("-inf"), None)
     if not installed():
         return False
     now = time.monotonic()
@@ -136,7 +216,7 @@ def available(fresh=False) -> bool:
     if not fresh and now - _available_cache[0] < 10:
         return _available_cache[1]
     try:
-        ok = service_active() and _mode() in (0, 1, 2, 3)
+        ok = cached_service_active(fresh=fresh) and _mode() in (0, 1, 2, 3)
     except (OSError, ValueError, subprocess.SubprocessError):
         ok = False
     _available_cache = (now, ok)
@@ -157,16 +237,25 @@ class Client:
         self.last_error = ""
         self.users_cache = (float("-inf"), [])
 
-    def available_modes(self):
+    def available_modes(self, fresh=True):
+        """User requests query D-Bus; polling keeps the last known modes on failure."""
+        global _available_modes_cache
+        now = time.monotonic()
+        if not fresh and now - _available_modes_cache[0] < AVAILABLE_MODES_CACHE:
+            return set(_available_modes_cache[1] or ())
         try:
-            data = _busctl("call", SERVICE, ROOT, MODE, "AvailableModes")
+            data = _busctl("call", SERVICE, ROOT, MODE, "AvailableModes", record_failure=fresh)
             names = {"integrated": 0, "hybrid": 1, "manual": 2, "smart": 3}
-            return {v if type(v) is int else names[v.lower()]
-                    for v in _values(data)
-                    if (type(v) is int and v in range(4))
-                    or (isinstance(v, str) and v.lower() in names)}
+            modes = {v if type(v) is int else names[v.lower()]
+                     for v in _values(data)
+                     if (type(v) is int and v in range(4))
+                     or (isinstance(v, str) and v.lower() in names)}
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            raise OSError(str(exc)) from exc
+            if fresh:
+                raise OSError(str(exc)) from exc
+            modes = _available_modes_cache[1]
+        _available_modes_cache = (now, modes)
+        return set(modes or ())
 
     def _device_info(self):
         from . import gpu
@@ -286,7 +375,7 @@ class Client:
                 self.users_cache = (float("-inf"), [])
         return None
 
-    def _check_outputs(self, mode):
+    def _check_outputs(self, mode, smart=False):
         if mode != 1:
             raise OSError("Cannot read connector status")
         for attempt in range(2):
@@ -299,7 +388,8 @@ class Client:
                         break  # A hot-unplugged connector needs a fresh enumeration.
                     raise OSError("Cannot read connector status")
                 if status == "connected":
-                    raise OSError("A display is connected to the dGPU; refusing Eco")
+                    raise OSError("A display is connected to the dGPU; refusing Smart" if smart else
+                                  "A display is connected to the dGPU; refusing Eco")
             else:
                 return
 
@@ -328,9 +418,8 @@ class Client:
         if not installed():
             raise OSError("cardwire is not running: install it and enable cardwired.service")
         mode = _mode()
-        if mode in (2, 3):
-            raise OSError("cardwire is in Manual mode; choose Eco or Standard in Boreas" if mode == 2 else
-                          "cardwire is in Smart mode; choose Eco or Standard in Boreas")
+        if mode == 2:
+            raise OSError("cardwire is in Manual mode; choose Eco or Standard in Boreas")
         device = self._device_info()
         power = self._power_state()
         device = self.device or device
@@ -343,7 +432,7 @@ class Client:
                            if pid.isascii() and pid.isdigit() and pid != str(os.getpid()))
             self.users_cache = (time.monotonic(), users)
         users = self.users_cache[1]
-        return {"policy": "eco" if mode == 0 else "standard", "cardwire_mode": mode,
+        return {"policy": {0: "eco", 1: "standard", 3: "smart"}[mode], "cardwire_mode": mode,
                 "power_state": power, "runtime_status": runtime,
                 "users": users, "device": dict(device)}
 
@@ -363,7 +452,7 @@ class Client:
             restore_mode = None
             written = self.mode_written
             try:
-                if command not in ("status", "eco", "standard"):
+                if command not in ("status", "eco", "standard", "smart"):
                     raise ValueError("Unknown cardwire command")
                 if command == "eco":
                     mode = self.preflight()
@@ -376,6 +465,20 @@ class Client:
                     elif mode == 1:
                         self._check_outputs(mode)
                     self._write_mode(0)
+                elif command == "smart":
+                    mode = self.preflight()
+                    if mode == 2:
+                        restore_mode = mode
+                        self._write_mode(1)
+                        if _mode() != 1:
+                            raise OSError("cardwire did not apply the requested policy")
+                        self._check_outputs(1, smart=True)
+                    elif mode == 1:
+                        self._check_outputs(mode, smart=True)
+                    if mode != 3:
+                        self._write_mode(3)
+                    if _mode() != 3:
+                        raise ValueError("cardwire did not apply the requested policy")
                 elif command == "standard":
                     self._write_mode(1)
                 elif _cached_error() is not None:
@@ -392,7 +495,7 @@ class Client:
                     self.mode_written = written
                 if command == "status":
                     self._report_error(exc)
-                if isinstance(exc, OSError):
+                if isinstance(exc, OSError) or (command == "smart" and isinstance(exc, ValueError)):
                     raise
                 raise OSError(str(exc)) from exc
             self.last_error = ""

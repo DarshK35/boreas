@@ -320,11 +320,13 @@ class MainWindow(QWidget):
         self.screen_group = self.screen_seg.group
         self.screen_row = row(_("Refresh rate"), self.screen_seg, height=SEG_ROW)
         lay.addWidget(self.screen_row)
-        lay.addWidget(hline())
+        self.screen_div = hline()
+        lay.addWidget(self.screen_div)
         self.overdrive = Switch()
         self.overdrive.clicked.connect(self.set_overdrive)
         self.overdrive_row = row(_("Panel overdrive"), self.overdrive, height=56)
         lay.addWidget(self.overdrive_row)
+        self.screen_card = card_
         cl.addWidget(card_)
 
         # Keyboard
@@ -836,6 +838,7 @@ class MainWindow(QWidget):
 
         od = s["attrs"].get("panel_overdrive")
         self.overdrive_row.setVisible(od is not None)
+        self._fit_screen_card()
         if od:
             self.overdrive.setChecked(bool(od["current"]))
 
@@ -946,6 +949,7 @@ class MainWindow(QWidget):
         for k, label in items:
             self.screen_seg.add(k, label)
         self.screen_row.setVisible(bool(items))  # the row is hidden without kscreen-doctor
+        self._fit_screen_card()
         first = rates and not self.screen_rates
         self.screen_rates = rates
         if info:
@@ -1031,6 +1035,12 @@ class MainWindow(QWidget):
     def set_gpu_backend(self):
         backend = "ebpf" if self.gpu_ebpf.isChecked() else "firmware"
         self.action("set_gpu_backend", hold=("gpu_backend", backend), backend=backend)
+
+    def _fit_screen_card(self):
+        # Without kscreen-doctor (GNOME) and without panel overdrive the card would be empty.
+        rows = [not self.screen_row.isHidden(), not self.overdrive_row.isHidden()]
+        self.screen_div.setVisible(all(rows))
+        self.screen_card.setVisible(any(rows))
 
     def set_overdrive(self):
         self.action("set_overdrive", value=1 if self.overdrive.isChecked() else 0)

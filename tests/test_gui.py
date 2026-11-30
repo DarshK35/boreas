@@ -581,6 +581,31 @@ class TestPanels(unittest.TestCase):
         self.assertEqual(actions, [("set_overdrive", {"value": 0})])
 
 
+    def test_display_card_is_hidden_when_it_has_nothing_to_show(self):
+        # GNOME has no kscreen-doctor and many TUF panels have no overdrive: no empty card.
+        w = self.w
+        od = {"current": 1, "min": None, "max": None, "default": None, "choices": [0, 1]}
+        w.status = {**TestHeldSelection.STATUS, "attrs": {}}
+        w.busy = False
+        with patch.object(A, "run_async", screen_job_inline), patch.object(A.screen, "internal", lambda: None), \
+                patch.object(A.QTimer, "singleShot", lambda ms, fn: None):
+            w._build_screen_buttons()
+        w.render()
+        self.assertTrue(w.screen_card.isHidden())
+        w.status["attrs"]["panel_overdrive"] = od
+        w.render()
+        self.assertFalse(w.screen_card.isHidden())
+        self.assertTrue(w.screen_div.isHidden())  # one row: no line under the missing one
+        info = {"name": "eDP-1", "current": 240, "rates": {60: 1, 240: 2}}
+        with patch.object(A, "run_async", screen_job_inline), patch.object(A.screen, "internal", lambda: info):
+            w._build_screen_buttons()
+        self.assertFalse(w.screen_card.isHidden())
+        self.assertFalse(w.screen_div.isHidden())
+        del w.status["attrs"]["panel_overdrive"]
+        w.render()
+        self.assertFalse(w.screen_card.isHidden())
+        self.assertTrue(w.screen_div.isHidden())
+
 class TestRightToLeft(unittest.TestCase):
     def test_flow_layout_fills_from_the_right(self):
         from PySide6.QtCore import QRect, Qt

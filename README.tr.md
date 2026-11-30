@@ -180,7 +180,7 @@ Güç profilini masaüstüne geri verdiyseniz (yukarıda), KDE'nin prize ve pile
 boreas                 # arayüz (tepsi)
 boreasctl status
 boreasctl mode turbo   # sessiz | dengeli (silent | balanced) | turbo | next | prev | <id> (özel modlar; kimlikler `boreasctl status`'ta)
-boreasctl gpu eco      # eco | standard | optimized | ultimate
+boreasctl gpu eco      # eco | standard | optimized | ultimate | smart (yalnız cardwire arka ucunda; orada optimized yok)
 boreasctl charge 80
 boreasctl cputemp 85   # etkin mod; default = firmware varsayılanı
 boreasctl cpufloor 45  # hedef SPL'yi 45 W altına çekmez; min = firmware minimumu
@@ -304,8 +304,8 @@ ilk denemesini bekliyor. Sizde varsa deneyin ve
 seçmek engeli yeniden başlatmadan kaldırır.
 
 Yardımcı programı kurulum betiği yerleştirir
-([Kurulum](#kurulum) bölümüne bakın); **GPU modu** kartındaki **eBPF motoru (yeniden başlatmadan Eco) ·
-Deneysel** anahtarıyla ya da şu komutla açana kadar kapalı kalır:
+([Kurulum](#kurulum) bölümüne bakın); **GPU modu** kartının **GPU motoru** satırından **eBPF**'yi
+seçene ya da şu komutu çalıştırana kadar kapalı kalır:
 
 ```bash
 boreasctl gpu-backend ebpf       # eBPF GPU engellemesini aç
@@ -315,6 +315,45 @@ boreasctl gpu-backend firmware   # varsayılan ASUS firmware arka ucuna dön
 Erişimi engellemek GPU'nun uyuduğunu göstermez ve bu bir güç tasarrufu iddiası değildir: G713PV'de GPU
 bir çekirdekle D3cold'a indi, bir başkasıyla uyanık kaldı. Derleme, yamalı yardımcıyı güncellemelerde
 koruma, sınırlar ve test kaydı [docs/gpu-engine.md](docs/gpu-engine.md) dosyasında.
+
+### cardwire (D-Bus)
+
+Üçüncü arka uç, sistemde kurulu `cardwired` servisiyle sistem D-Bus'ı üzerinden konuşur; cardwire
+kodunu içermez veya kütüphane olarak kullanmaz. Varsayılan firmware'dir; Boreas'ın kendi eBPF yardımcısı da kullanılabilir.
+
+`cardwire` paketini ayrıca kurun: CachyOS paketlerinden veya AUR'dan, Fedora'da Terra'dan. CachyOS'ta:
+
+```bash
+sudo pacman -S cardwire
+sudo systemctl enable --now cardwired
+```
+
+Boreas `cardwired` servisini asla kurmaz ya da maskelemez; servisi yalnızca siz onaylarsanız durdurur ya
+da başlatır. **GPU modu** kartının **GPU motoru** satırında **Firmware / eBPF / cardwire** seçenekleri
+bulunur. cardwire seçeneği cardwire kuruluysa görünür. eBPF motoru ile `cardwired` aynı dGPU'yu birlikte
+engelleyemez, bu yüzden ikisi arasındaki geçiş önce sorar: `cardwired` çalışırken eBPF seçilirse servis
+durdurulur ve devre dışı bırakılır, servis durmuşken cardwire seçilirse servis etkinleştirilir ve
+başlatılır. Geçiş başarısız olursa Boreas servisi ve önceki motoru geri getirir. Firmware seçmek servise
+hiç dokunmaz. cardwire'ı buradan seçin ya da çalıştırın:
+
+```bash
+boreasctl gpu-backend cardwire                    # cardwired zaten çalışıyor
+boreasctl gpu-backend cardwire --start-cardwired  # cardwired'ı da etkinleştir ve başlat
+boreasctl gpu-backend ebpf --stop-cardwired       # eBPF'e dönüş: cardwired'ı durdur ve devre dışı bırak
+```
+
+Seçim `/etc/boreas/config.json` dosyasına kaydedilir. Bu arka uçta GPU modu kartı cardwire'ın
+modlarını gösterir: Eco, cardwire'da Integrated; Standart, Hybrid; Smart ise cardwire'ın Smart moduna
+karşılık gelir. Smart'ta Boreas cardwire'ı Smart'a alır ve kararı cardwire'a bırakır: cardwire 0.12'de
+dGPU, siz cardwire'da bir uygulamaya izin verene kadar kapalı kalır (cardwire'ın uygulama listesi ya da
+`cardwire launch <program>`). Optimized bu arka uçta gösterilmez. Aynı davranış için cardwire'ın kendi
+ayarını kullanın: `cardwire config battery-auto-switch`. cardwire'ı seçtiğinizde kayıtlı Optimized,
+Standart'a çevrilir. Ultimate yine firmware MUX yolunu kullanır ve yeniden başlatma ister. Bu arka uçta `nvidia-powerd` servisini
+cardwire yönetir; Boreas ona dokunmaz.
+
+cardwire 0.12.3 ile ROG Strix G713PV'de denendi: Eco, Standart, Smart, arka uçtan çıkış ve Eco ya da Smart'tayken yeniden başlatma çalışıyor. Mod değişiklikleri,
+eBPF veya firmware'e dönüş, açılış, kapanış, sınırlar ve test durumunun tamamı
+[docs/gpu-engine.md](docs/gpu-engine.md#cardwire-backend-d-bus) dosyasında.
 
 ## Geliştirme
 

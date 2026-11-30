@@ -14,6 +14,8 @@ Original author/maintainer: luytan and Cardwire contributors.
 License: GNU General Public License, version 3 (GPL-3.0).
 Full license: gpu-engine/vendor/LICENSE.cardwire (also LICENSE in this repository).
 
+The cardwire backend does not link cardwire code: it talks to the running service over D-Bus; the vendored crates remain only for the eBPF backend.
+
 The following directories are vendored from that commit:
 - gpu-engine/vendor/cardwire-ebpf
 - gpu-engine/vendor/cardwire-ebpf-userspace

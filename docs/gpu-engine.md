@@ -1,4 +1,10 @@
-# Experimental embedded GPU engine
+# GPU backends
+
+Firmware is the default backend. The embedded eBPF backend remains available.
+The third backend uses an installed cardwire service over system D-Bus; see
+[cardwire backend (D-Bus)](#cardwire-backend-d-bus).
+
+The sections below describe the eBPF backend unless stated otherwise.
 
 Experimental integration with limited hardware validation (see below). Default: firmware.
 Do not enable on an unattended laptop. No kernel/boot settings are changed by the installer.
@@ -141,9 +147,9 @@ functionality. A successful build does not prove the running kernel accepts it.
 ## Explicit selection and rollback
 
 First leave firmware Eco or Ultimate, select Standard and reboot if required.
-Confirm the dGPU is present. Do not run cardwired or another GPU-switching tool
-concurrently. Enable **eBPF engine (no-reboot Eco) · Experimental** in the UI's GPU
-mode card, or use:
+Confirm the dGPU is present. For the eBPF backend, do not run cardwired or another
+GPU-switching tool concurrently. Select **eBPF** in the **GPU engine** row of the
+UI's GPU mode card, or use:
 
 ```sh
 boreasctl gpu-backend ebpf
@@ -170,9 +176,10 @@ PCI power state and runtime status separately: `eco` with `D0 / active` does not
 mean the GPU is asleep. An `unknown` mode / backend_error is a failure.
 Normal stop/EOF releases BPF links. SIGKILL can skip restoration of nvidia-powerd;
 check its previous service state and restore it manually if necessary.
-The parent rejects an active cardwired before spawning its helper. This integration
-does not control an existing cardwired service. Do not launch the internal helper
-directly alongside cardwired.
+The parent rejects an active cardwired before spawning its eBPF helper. The eBPF
+backend does not control an existing cardwired service. Do not launch the internal
+helper directly alongside cardwired. The cardwire backend below instead requires
+cardwired to be running.
 
 ### Locally maintained helper and compatibility
 
@@ -293,3 +300,229 @@ the iGPU's `renderD128` opened in every step. After 75 seconds in Eco the GPU re
 pending, and nvidia-powerd was stopped in Eco and active again in Standard.
 Suspend/resume, AC/battery and Ultimate were not repeated. This says nothing about a
 Radeon dGPU.
+
+## cardwire backend (D-Bus)
+
+This backend talks to the installed `cardwired` service over system D-Bus. It does
+not embed or link cardwire code and does not use Boreas's Rust helper. The embedded
+eBPF backend remains a separate option. This backend follows cardwire author luytan's
+suggestion to use the installed service through D-Bus and avoid maintaining copied
+cardwire code.
+
+### Selection and installation
+
+Install `cardwire` from your distribution's packages: CachyOS or the AUR, or Terra
+on Fedora. For example, on CachyOS:
+
+```sh
+sudo pacman -S cardwire
+sudo systemctl enable --now cardwired
+```
+
+Boreas never installs or masks `cardwired`, and it stops or starts the service only
+after you confirm (see Backend transitions). Select **cardwire** in the
+**GPU engine** row of the GPU mode card (**Firmware / eBPF / cardwire**), or run:
+
+```sh
+boreasctl gpu-backend cardwire
+```
+
+The cardwire choice appears when cardwire is installed (the `cardwired.service` unit
+exists), also while the service is stopped. If already selected, it remains visible
+when the service is unavailable.
+Selection requires cardwire to offer Integrated mode. First leave firmware Eco or
+Ultimate, select Standard and reboot if required. The backend choice is saved in
+`/etc/boreas/config.json` after the transition succeeds. The `BOREAS_GPU_BACKEND`
+override described above also takes precedence here.
+
+### Modes and ownership
+
+| Boreas mode | cardwire mode |
+|---|---|
+| Eco | Integrated |
+| Standard | Hybrid |
+| Smart | Smart |
+
+With this backend the GPU mode card shows cardwire's modes, and Optimized is not one
+of them: the button is hidden, `boreasctl gpu optimized` is refused, and a saved
+Optimized becomes Standard when you select cardwire. Boreas never changes cardwire's
+mode because of the power source. For "off on battery, on when plugged in" use
+cardwire's own setting, `cardwire config battery-auto-switch` (not tested with Boreas).
+Keep cardwire's external-display switching disabled; it is disabled by default.
+Ultimate still uses Boreas's firmware MUX path and requires a reboot.
+
+cardwire manages `nvidia-powerd`: it stops it in Integrated and starts it in Hybrid.
+Boreas does not manage that service in this backend.
+
+Smart is offered only with this backend and only when cardwire lists it (laptops with
+one integrated and one discrete GPU). Boreas writes cardwire's Smart mode and then
+leaves every decision to cardwire: it does not follow the power source and writes
+nothing more while cardwire stays in Smart. In cardwire 0.12 Smart keeps the dGPU
+blocked, like Integrated, until an app is allowed in cardwire (its app list, a
+`CARDWIRE_*` environment variable or `cardwire launch <program>`); games are not
+detected automatically. Because the dGPU is blocked, Boreas refuses Smart while a
+display is connected to the dGPU, as it does for Eco.
+
+If cardwire is switched to Smart with its own tool, Boreas does not write over it: at
+the next start or resume it saves Smart as its own mode. Choosing Eco or
+Standard in Boreas replaces Smart. Manual is not offered: choosing a mode
+in Boreas replaces it. When you leave cardwire for firmware or eBPF, a saved Smart
+becomes Standard.
+
+### Backend transitions
+
+The embedded eBPF helper and `cardwired` cannot run together, because both would
+block the same dGPU. Boreas therefore switches the service itself, but only when
+you ask for it:
+
+- **To eBPF while `cardwired` is running.** The GPU engine row asks "The eBPF engine
+  cannot run together with cardwired. Boreas will stop and disable the cardwired
+  service. Continue?". On Yes, Boreas first puts cardwire in Hybrid (so the dGPU is
+  not left blocked and cardwire's saved mode is Hybrid), then runs
+  `systemctl disable --now cardwired.service`, checks that it is inactive, and
+  selects the eBPF engine. From Smart the saved target becomes Standard.
+- **To cardwire while `cardwired` is stopped.** The row asks "cardwired is not
+  running. Boreas will enable and start the cardwired service. Continue?". On Yes,
+  Boreas runs `systemctl enable --now cardwired.service`, waits up to 15 seconds for
+  it to answer on D-Bus, and then selects cardwire as usual.
+- **To Firmware.** Never touches the service.
+
+The same from the command line:
+
+```sh
+boreasctl gpu-backend ebpf --stop-cardwired
+boreasctl gpu-backend cardwire --start-cardwired
+```
+
+Without the flag the old refusals stay: `boreasctl gpu-backend ebpf` while
+`cardwired` is active answers "Stop cardwired first ...", and
+`boreasctl gpu-backend cardwire` while it is stopped answers "cardwire is not
+running ...". Both messages name the flag.
+
+If the switch fails after the service was changed, Boreas rolls back: the service
+gets the active and enabled state it had before, and the previous engine and GPU
+mode are selected again. If the rollback itself fails, the notice says so. One case
+is named in it: when Boreas had to move cardwire from another mode to Hybrid before
+stopping the service and the restarted `cardwired` does not answer within 30
+seconds, the notice ends with "cardwire was left in Hybrid".
+
+Only the unit `cardwired.service` is ever started, stopped, enabled or disabled; the
+name is fixed in the code and is not taken from the request. The request goes through
+the daemon socket `/run/boreas.sock` (root:wheel, mode 0660), so every member of the
+`wheel` group can trigger it without a password, like every other Boreas setting.
+
+To return from cardwire to firmware while cardwired is running, select firmware
+directly:
+
+```sh
+boreasctl gpu-backend firmware
+```
+
+Boreas writes Hybrid before releasing cardwire. Backend selection does not change
+the MUX or request a reboot; Ultimate and a pending Ultimate request are preserved.
+If cardwired is already stopped or removed, Boreas can still leave this backend
+without writing a mode over D-Bus. If the stopped unit is still enabled with
+Integrated saved, Boreas asks you to start cardwired so it can write Hybrid, or
+disable the unit before leaving. Otherwise cardwire would hide the dGPU again at
+its next start.
+
+### Shutdown and startup
+
+Stopping Boreas leaves cardwire's mode unchanged. cardwire restores its own saved
+mode on boot. `boreasd.service` orders itself after `cardwired.service` without a
+Wants or Requires dependency; this ordering does not start cardwired. If cardwired
+arrives late at startup, Boreas retries the saved target every few seconds for up
+to two minutes.
+
+### Limits and test status
+
+Eco is refused if a display is connected to the dGPU. An unreadable connector
+status also prevents entering Eco. Choose Standard before connecting a dGPU
+display; Boreas does not provide automatic display-triggered switching here.
+The client must be able to identify one NVIDIA or AMD dGPU.
+
+The status line shows `cardwire · <policy> · <power_state> / <runtime_status>` and a
+summary of processes holding the dGPU; the tooltip lists the processes. Missing
+power or runtime readings appear as `?`. Eco policy alone does not prove the GPU
+is asleep.
+
+Tested on 29 November 2026 with cardwire 0.12.3 (CachyOS package) on an ASUS ROG
+Strix G713PV (RTX 4060), with `cardwired` running and Boreas 0.1.12 plus this backend:
+
+- Selecting cardwire through `boreasctl gpu-backend cardwire` and in the GPU engine row.
+- Eco: cardwire switched to Integrated, nvidia-powerd stopped, the dGPU's PCI device and
+  `/dev/nvidia0` were hidden, and the dGPU reached D3cold within about 15 seconds.
+- Standard: cardwire switched back to Hybrid, the dGPU and nvidia-powerd came back.
+- Eco while cardwire was in Smart mode: Boreas went through Hybrid to Integrated.
+- Leaving cardwire for firmware while in Eco: Boreas wrote Hybrid first.
+- Smart: from Standard, cardwire switched to Smart, nvidia-powerd stopped and the dGPU
+  reached D3cold about 25 seconds later. Choosing Smart again and a reapply wrote nothing.
+  Smart to Eco, Eco to Smart and Smart to Standard worked. With Standard saved in Boreas,
+  `cardwire set smart` followed by a reapply made Boreas save Smart without a write.
+- Smart and the power source: unplugging the charger and plugging it back in left cardwire
+  in Smart and Boreas wrote nothing. The dGPU woke to D0 when the charger was unplugged
+  and was back in D3cold about 10 seconds after it was plugged in again.
+- Reboot in Smart with `cardwired` enabled: cardwire restored Smart itself, `boreasd`
+  started after it and reported Smart with no error, and the dGPU was in D3cold.
+- Reboot in Eco with `cardwired` enabled: cardwire restored Integrated itself, `boreasd`
+  started after it, Boreas reported Eco with no error and the dGPU was in D3cold.
+- `cardwired` coming up late: `boreasd` was started with `cardwired` stopped and cardwire
+  left in Hybrid. `boreasd` started normally and showed the D-Bus error as a notice. When
+  `cardwired` came up 12 seconds later, Boreas wrote Integrated about 3 seconds after it,
+  cleared the notice, and the dGPU reached D3cold about 10 seconds later.
+- A display on the dGPU: with a TV on the HDMI port (which the dGPU drives), Eco was
+  refused with "A display is connected to the dGPU; refusing Eco", cardwire stayed in
+  Hybrid and the dGPU stayed on.
+
+- Confirmed switching between eBPF and cardwire (Boreas stops or starts `cardwired`), on
+  battery, through `boreasctl` and with the service state read from systemd after each step:
+  - Firmware to eBPF with `--stop-cardwired`: took 1.3 seconds, `cardwired` ended inactive
+    and disabled, eBPF was selected, and Eco then put the dGPU in D3cold in 12 seconds
+    without a reboot.
+  - eBPF to cardwire with `--start-cardwired`: took 1.1 seconds, `cardwired` ended active
+    and enabled, cardwire was selected in Hybrid. Smart then reached D3cold in 13 seconds,
+    and Eco and Smart again worked.
+  - cardwire to eBPF with `--stop-cardwired` from Standard (1.2 seconds) and from Smart
+    (3.2 seconds; cardwire logged "Switched to Hybrid" before it stopped and the saved
+    target became Standard). After the switch from Standard, eBPF Eco reached D3cold in
+    7 seconds.
+  - Without the flag: `boreasctl gpu-backend ebpf` while `cardwired` was active was refused
+    from cardwire and from Firmware with "Stop cardwired first ...", and
+    `boreasctl gpu-backend cardwire` while it was stopped was refused with "cardwire is not
+    running ..."; nothing changed in either case.
+  - cardwire to Firmware left `cardwired` active and enabled.
+  - Both confirmation dialogs in the GPU engine row were used once each way (eBPF, cardwire,
+    eBPF again); the journal showed `cardwired` stopping, starting and stopping.
+  - A failed switch, forced by moving the eBPF helper away so the eBPF start failed after
+    `cardwired` had been stopped: from Firmware, `cardwired` was started again about one
+    second later (active and enabled) and Firmware and Standard stayed selected; from
+    cardwire in Eco, Boreas wrote Hybrid, stopped `cardwired`, started it again after the
+    failure and wrote Integrated back, and the dGPU was in D3cold again 18 seconds later.
+    With cardwire put in Integrated outside Boreas while Firmware was selected, the switch
+    was refused before the service was touched ("The eBPF engine needs an NVIDIA dGPU"),
+    because Integrated hides the dGPU.
+  - eBPF in Eco to cardwire with `--start-cardwired`: Boreas first sets the eBPF engine to
+    Standard, because eBPF Eco blocks the dGPU's device nodes and `cardwired` looks for GPUs
+    only when it starts (without this step cardwire did not see the dGPU and did not offer
+    Integrated; Boreas refused and put everything back). With the step the switch took 2.6
+    seconds and cardwire went to Integrated. The dGPU reached D3cold about 50 seconds later:
+    `cardwired` woke it while starting, so this is slower than Eco with `cardwired` already
+    running.
+  - A reboot right after a switch: after eBPF in Eco with `cardwired` stopped and disabled,
+    the machine came up with eBPF in Eco, `cardwired` did not start and the dGPU was in
+    D3cold. After cardwire in Standard with `cardwired` enabled, it came up with
+    `cardwired` running, cardwire in Hybrid and cardwire selected in Boreas, with no notice.
+  - A display on the dGPU during a switch: with a TV on the HDMI port and Standard selected,
+    cardwire to eBPF took 1.3 seconds and eBPF to cardwire 1.1 to 1.4 seconds; the picture
+    stayed on and Standard was kept. Eco was refused by both engines ("A display is
+    connected to the dGPU; refusing Eco"). Before a fix, the refused Eco stayed saved, so
+    the next switch to cardwire asked cardwire for Eco and was refused (Boreas put
+    everything back); a refused mode now leaves the saved mode as it was. Smart with the TV
+    connected was refused the same way ("A display is connected to the dGPU; refusing
+    Smart"), cardwire stayed in Hybrid and Standard stayed saved.
+
+Not yet tested on hardware: a rollback that has to write an earlier cardwire mode back
+after selecting eBPF from Firmware, allowing an app in Smart, how long the dGPU stays awake on battery in Smart,
+AMD dGPUs and cardwire 0.13. Unit
+tests cover the display refusal, AMD discovery and the 0.13 reply format with a fake
+D-Bus.

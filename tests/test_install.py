@@ -19,6 +19,17 @@ REPO = Path(__file__).resolve().parents[1]
 FAKE_HELPER = b'#!/bin/sh\necho fake helper\n'
 
 
+class CardwireServiceOrderingTests(unittest.TestCase):
+    def test_cardwired_is_only_a_weak_ordering_dependency(self):
+        unit = (REPO / "data/boreasd.service").read_text()
+        after = re.search(r"^After=(.+)$", unit, re.M).group(1).split()
+        self.assertIn("cardwired.service", after)
+        self.assertIn("systemd-modules-load.service", after)
+        self.assertIn("nvidia-powerd.service", after)
+        for dependencies in re.findall(r"^(?:Wants|Requires)=(.+)$", unit, re.M):
+            self.assertNotIn("cardwired.service", dependencies.split())
+
+
 class SmuInstallChoiceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

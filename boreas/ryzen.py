@@ -2,7 +2,7 @@
 
 The command is the one RyzenAdj calls set_tctl_temp. The module (smu/boreas_smu.c) picks the
 command and the MP1 mailbox for the CPU itself and holds the BIOS's own ACPI lock (\\_SB.AM00)
-around every mailbox use; userspace only asks for "version" or "ceiling N °C". Boreas never
+around every mailbox use (on Renoir/Lucienne/Cezanne, whose BIOS takes no lock, only its own); userspace only asks for "version" or "ceiling N °C". Boreas never
 touches the SMU mailbox from userspace: the raw PCI 0xB8/0xBC transport that earlier versions
 carried was removed (docs/cpu-smu.md says why).
 """

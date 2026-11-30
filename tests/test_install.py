@@ -158,6 +158,18 @@ class SmuInstallChoiceTests(unittest.TestCase):
         self.assertEqual({entry[0] for entry in ns['VERIFIED']},
                          {family.name for family in ryzen.FAMILIES.values() if family.verified})
 
+    def test_check_script_and_module_agree_on_families_without_a_bios_lock(self):
+        # without \\_SB.AM00 the module loads only where the BIOS itself takes no mailbox lock
+        text = (REPO / 'tools/smu-check.sh').read_text()
+        body = text.split("<<'EOF'\n", 1)[1].split('\ninfo = {}', 1)[0]
+        ns = {}
+        exec(body.replace('tables = sys.argv[1]', 'tables = "."'), ns)
+        source = (REPO / 'smu/boreas_smu.c').read_text()
+        groups = re.findall(r'\.name = "([^"]+)",(.*?)\n\t\}', source, re.S)
+        lockless = {name for name, fields in groups if '.no_bios_lock = true' in fields}
+        self.assertEqual(lockless, {'Renoir/Lucienne/Cezanne'})
+        self.assertEqual({entry[0].replace(' ', '') for entry in ns['NO_BIOS_LOCK']}, lockless)
+
     def test_installer_calls_choice_before_smu_file_check(self):
         script = (REPO / 'install.sh').read_text()
         call = '(cd "$SRC" && python3 -m boreas.ryzen install-choice) ||'

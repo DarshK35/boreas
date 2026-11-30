@@ -239,7 +239,7 @@ Hence the module's two rules:
    touches the `0xB8/0xBC` or `0xA0/0xA4` windows itself.
 2. It holds the BIOS's `\_SB.AM00` (`acpi_acquire_mutex`, 500 ms) for every message, so the BIOS and
    Boreas never write the mailbox at the same time. A BIOS without that mutex does not get the
-   module at all.
+   module, except on Renoir / Lucienne / Cezanne (below).
 
 ### Which ASUS BIOSes carry the lock
 
@@ -257,9 +257,19 @@ the BIOS versions of these dumps are unknown. Finding the lock is not a hardware
 
 `AM00` is absent on ROG Strix G513RM (Rembrandt), ROG Strix G513QY and TUF A17 FA706QR
 (Cezanne), TUF A17 FA706IHRB (Renoir), TUF FX505DU and Zephyrus GA502DU (Picasso), and
-Zenbook Flip Q508UG (Lucienne). The module does not load on those BIOSes, so power-feedback
-remains in use. These older BIOSes access the same MP1 addresses under differently named mutexes
-such as `NAPM` and `TMUT`.
+Zenbook Flip Q508UG (Lucienne). These older BIOSes have differently named mutexes such as `NAPM`
+and `TMUT`.
+
+The tables of a TUF A15 FA506QM (Cezanne, Ryzen 9 5900HX), sent in issue #10 on 2026-11-30, were
+read the same way. They have no `AM00`. Their AMD table (`SSDT1`, OEM table id `AmdTable`) holds the
+MP1 command, response and first argument addresses (`0x03B10528`, `0x03B10564`, `0x03B10998`) as
+`BankField`s over the ECAM page `AGRB`, and **no method in that table acquires any mutex**. `NAPM` is in
+the DSDT and guards one write through the `0xB8/0xBC` window to an IOHC register, not the mailbox.
+On this BIOS there is no lock to share, so for the Renoir / Lucienne / Cezanne group the module loads
+without `\_SB.AM00` and uses its local lock only, as RyzenAdj and ryzen_smu do. The remaining risk is
+the one the lock removes elsewhere: a BIOS mailbox message at the same moment as Boreas's. Boreas
+writes only when a mode or its target changes. The other families without `AM00` (Picasso, Rembrandt)
+still do not get the module, because their mailbox access has not been decoded.
 
 The BIOS method using `AM00` is `A018` on Dragon Range and has other names on other families
 (for example `A127`). The module checks only the mutex name; the order of operations in those

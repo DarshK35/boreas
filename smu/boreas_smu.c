@@ -56,6 +56,14 @@ struct boreas_smu_group {
 	u32 command;
 	u32 response;
 	u32 argument0;
+	/*
+	 * The BIOS of this family writes the MP1 mailbox without any AML mutex
+	 * (TUF A15 FA506QM, Cezanne: AMD's SSDT reaches the mailbox through
+	 * BankFields and no method around it acquires a mutex). Without
+	 * \_SB.AM00 there is no lock to share, and the module uses its local
+	 * lock only, as RyzenAdj and ryzen_smu do.
+	 */
+	bool no_bios_lock;
 };
 
 enum boreas_smu_group_id {
@@ -80,6 +88,7 @@ static const struct boreas_smu_group boreas_smu_groups[] = {
 		.command = 0x03b10528,
 		.response = 0x03b10564,
 		.argument0 = 0x03b10998,
+		.no_bios_lock = true,
 	},
 	[BOREAS_GROUP_C] = {
 		.name = "VanGogh/Mendocino/Rembrandt/Phoenix/HawkPoint",
@@ -142,10 +151,12 @@ static int boreas_smu_lock(void)
 	acpi_status status;
 
 	/* A018 uses this AML mutex for the same MP1 mailbox. */
-	status = acpi_acquire_mutex(boreas_smu_acpi_mutex, NULL,
-				    BOREAS_SMU_ACPI_TIMEOUT_MS);
-	if (ACPI_FAILURE(status))
-		return -EBUSY;
+	if (boreas_smu_acpi_mutex) {
+		status = acpi_acquire_mutex(boreas_smu_acpi_mutex, NULL,
+					    BOREAS_SMU_ACPI_TIMEOUT_MS);
+		if (ACPI_FAILURE(status))
+			return -EBUSY;
+	}
 
 	mutex_lock(&boreas_smu_mutex);
 	return 0;
@@ -154,7 +165,8 @@ static int boreas_smu_lock(void)
 static void boreas_smu_unlock(void)
 {
 	mutex_unlock(&boreas_smu_mutex);
-	acpi_release_mutex(boreas_smu_acpi_mutex, NULL);
+	if (boreas_smu_acpi_mutex)
+		acpi_release_mutex(boreas_smu_acpi_mutex, NULL);
 }
 
 static bool boreas_smu_wedged;
@@ -337,8 +349,12 @@ static int __init boreas_smu_init(void)
 	acpi_ret = acpi_get_handle(NULL, BOREAS_SMU_ACPI_PATH,
 				   &boreas_smu_acpi_mutex);
 	if (ACPI_FAILURE(acpi_ret)) {
-		pr_info("no \\_SB.AM00 mutex, not loading\n");
-		return -ENODEV;
+		boreas_smu_acpi_mutex = NULL;
+		if (!boreas_smu_group->no_bios_lock) {
+			pr_info("no \\_SB.AM00 mutex, not loading\n");
+			return -ENODEV;
+		}
+		pr_info("no \\_SB.AM00 mutex; this family's BIOS uses none for the mailbox, using the local lock only\n");
 	}
 
 	ret = boreas_smu_lock();

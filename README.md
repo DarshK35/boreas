@@ -68,6 +68,7 @@ uninstaller brings them back.
 | Model | Distribution, kernel | Status |
 |---|---|---|
 | ROG Strix G713PV | CachyOS, kernel 7.3 (asus-armoury) | developed and tested here |
+| TUF Gaming A15 FA506QM | Fedora 45, kernel 7.3 (asus-nb-wmi) | tested by a user ([#10](https://github.com/Yusuf-Yonturk/boreas/issues/10)): modes, keyboard color, Eco after a reboot; this model has no power limits, no custom fan curves and no MUX |
 
 Boreas is built on the kernel's standard asus-wmi / asus-armoury interfaces, so it is not written for one
 model. Cards for hardware it does not find (GPU modes, panel overdrive, refresh rate) stay hidden. Your
@@ -87,13 +88,14 @@ whether everything worked or not.
 | Power limits (SPL/SPPT/FPPT) | ✓ | asus-armoury `ppt_*` |
 | NVIDIA Dynamic Boost / temp target | ✓ | asus-armoury `nv_*` |
 | CPU temperature target (75-95 °C, per mode) | ✓ | Software feedback through asus-armoury |
-| The CPU's own temperature ceiling (SMU, on AMD Ryzen processors) | ✓ (on by default; needs `\_SB.AM00` in the BIOS) | Boreas's own `boreas_smu` kernel module (DKMS) |
+| The CPU's own temperature ceiling (SMU, on AMD Ryzen processors) | ✓ (on by default; needs `\_SB.AM00` in the BIOS, except on Renoir / Lucienne / Cezanne) | Boreas's own `boreas_smu` kernel module (DKMS) |
 | Auto mode on battery / AC | ✓ | `power_supply` |
 | GPU: Eco / Standard / Optimized / Ultimate | ✓ (Eco and Optimized with an NVIDIA dGPU; with a Radeon dGPU through the eBPF engine) | `dgpu_disable`, `gpu_mux_mode` |
 | Display: lowest rate / max / Auto (Auto also switches panel overdrive with AC) | ✓ (KDE) | `kscreen-doctor` |
 | Panel overdrive | ✓ | `panel_overdrive` |
 | Keyboard Aura (static, breathe with two colors, cycle, strobe; rainbow except on single-zone keyboards; Star, Rain, Highlight, Laser, Ripple, Comet, Flash on per-key keyboards; zone colors on four-zone keyboards) | ✓ | hidraw, report 0x5D (output report) |
 | Keyboard color that follows the CPU temperature, GPU mode or battery | ✓ | hidraw, written by the service |
+| Keyboard color on TUF models without an Aura USB device (static, breathe, cycle, strobe, and the colors that follow the machine; one color, no zones) | ✓ | `asus::kbd_backlight/kbd_rgb_mode` |
 | Keyboard brightness | ✓ | `asus::kbd_backlight` |
 | Charge limit | ✓ | `charge_control_end_threshold` |
 | Fn+F5 | ✓ | the service watches `platform_profile` and re-applies the mode's settings |
@@ -259,7 +261,9 @@ sudo modprobe boreas_smu && sudo systemctl try-restart boreasd   # or reboot
 
 Boreas recognises the CPU family by itself (Ryzen 2000-5000 mobile and G-series APUs, 6000-8000 mobile,
 the 7045HX and 9000HX series, Ryzen AI 300 / AI Max; not the desktop Ryzen 3000 / 5000 without graphics). The module refuses to load on any other CPU, and on a BIOS that does not offer the
-lock it shares with the BIOS (`\_SB.AM00`). When the module is missing, refuses, or reports an error,
+lock it shares with the BIOS (`\_SB.AM00`). The exception is Renoir / Lucienne / Cezanne (Ryzen 4000 /
+5000 mobile): the BIOS of this family that was checked (TUF A15 FA506QM) writes the SMU mailbox without
+any lock, so there the module loads without `\_SB.AM00` and uses its own lock only, as RyzenAdj does. When the module is missing, refuses, or reports an error,
 Boreas keeps the software target above. Details and the list of families are in
 [docs/cpu-smu.md](docs/cpu-smu.md).
 

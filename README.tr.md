@@ -68,6 +68,7 @@ supergfxd'yi maskeler, kaldırma betiği geri getirir.
 | Model | Dağıtım, çekirdek | Durum |
 |---|---|---|
 | ROG Strix G713PV | CachyOS, kernel 7.3 (asus-armoury) | burada geliştirildi ve denendi |
+| TUF Gaming A15 FA506QM | Fedora 45, kernel 7.3 (asus-nb-wmi) | bir kullanıcı denedi ([#10](https://github.com/Yusuf-Yonturk/boreas/issues/10)): modlar, klavye rengi, yeniden başlatmadan sonra Eco; bu modelde güç limitleri, özel fan eğrileri ve MUX yok |
 
 Boreas çekirdeğin standart asus-wmi / asus-armoury arayüzleri üzerine kuruludur; bu yüzden tek bir model için
 yazılmadı. Bulamadığı donanımın kartları (GPU modları, panel overdrive, yenileme hızı) gizli kalır.
@@ -86,13 +87,14 @@ Sıradaki satır sizin modeliniz olabilir: Boreas'ı çalıştırın, sonra her 
 | Güç limitleri (SPL/SPPT/FPPT) | ✓ | asus-armoury `ppt_*` |
 | NVIDIA Dynamic Boost / sıcaklık hedefi | ✓ | asus-armoury `nv_*` |
 | CPU sıcaklık hedefi (75-95 °C, mod başına) | ✓ | asus-armoury üzerinden yazılımsal geri besleme |
-| CPU'nun kendi sıcaklık tavanı (SMU, AMD Ryzen işlemcilerde) | ✓ (varsayılan açık; BIOS'ta `\_SB.AM00` gerekir) | Boreas'ın `boreas_smu` çekirdek modülü (DKMS) |
+| CPU'nun kendi sıcaklık tavanı (SMU, AMD Ryzen işlemcilerde) | ✓ (varsayılan açık; BIOS'ta `\_SB.AM00` gerekir, Renoir / Lucienne / Cezanne hariç) | Boreas'ın `boreas_smu` çekirdek modülü (DKMS) |
 | Pil/prize göre otomatik mod | ✓ | `power_supply` |
 | GPU: Eco / Standart / Optimized / Ultimate | ✓ (Eco ve Optimized NVIDIA dGPU ile; Radeon dGPU'da eBPF motoruyla) | `dgpu_disable`, `gpu_mux_mode` |
 | Ekran: en düşük hız / maks / Otomatik (Otomatik, panel overdrive'ı da prize göre açıp kapatır) | ✓ (KDE) | `kscreen-doctor` |
 | Panel overdrive | ✓ | `panel_overdrive` |
 | Klavye Aura (statik, iki renkli nefes, döngü, strobe; tek bölgeli klavyeler dışında gökkuşağı; tuş başına aydınlatmalı klavyelerde Star, Rain, Highlight, Laser, Ripple, Comet, Flash; 4 bölgeli klavyelerde bölge renkleri) | ✓ | hidraw, rapor 0x5D (output report) |
 | CPU sıcaklığını, GPU modunu ya da pili izleyen klavye rengi | ✓ | hidraw, rengi servis yazar |
+| Aura USB aygıtı olmayan TUF modellerde klavye rengi (statik, nefes, döngü, strobe ve makineyi izleyen renkler; tek renk, bölge yok) | ✓ | `asus::kbd_backlight/kbd_rgb_mode` |
 | Klavye parlaklığı | ✓ | `asus::kbd_backlight` |
 | Şarj limiti | ✓ | `charge_control_end_threshold` |
 | Fn+F5 | ✓ | servis `platform_profile`'ı izler, modun ayarlarını yeniden uygular |
@@ -259,7 +261,9 @@ sudo modprobe boreas_smu && sudo systemctl try-restart boreasd   # ya da yeniden
 
 Boreas CPU ailesini kendisi tanır (Ryzen 2000-5000 mobil ve G serisi APU'lar, 6000-8000 mobil,
 7045HX ve 9000HX serileri, Ryzen AI 300 / AI Max; grafik birimi olmayan masaüstü Ryzen 3000 / 5000 hariç). Modül başka bir CPU'da ve BIOS ile paylaştığı kilidi (`\_SB.AM00`) sunmayan bir
-BIOS'ta yüklenmez. Modül yoksa, yüklenmezse ya da hata bildirirse Boreas yukarıdaki yazılımsal hedefle
+BIOS'ta yüklenmez. İstisna Renoir / Lucienne / Cezanne (Ryzen 4000 / 5000 mobil): bu ailenin incelenen
+BIOS'u (TUF A15 FA506QM) SMU posta kutusuna hiçbir kilit almadan yazar, bu yüzden modül orada `\_SB.AM00` olmadan yüklenir ve RyzenAdj
+gibi yalnızca kendi kilidini kullanır. Modül yoksa, yüklenmezse ya da hata bildirirse Boreas yukarıdaki yazılımsal hedefle
 devam eder. Ayrıntılar ve aile listesi [docs/cpu-smu.md](docs/cpu-smu.md) dosyasında.
 
 Dizüstünüzün bunu kullanıp kullanamayacağını hiçbir şey kurmadan 10 saniyede görmek için (CPU ailesi ve

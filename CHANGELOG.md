@@ -3,10 +3,14 @@
 Boreas shows these notes from the **Release notes** link when a new version is available.
 Newest version first.
 
-## Unreleased
+## 0.1.13
 
-- **A cardwire GPU backend over system D-Bus.** Select Firmware / eBPF / cardwire in the GPU engine row, or use `boreasctl gpu-backend cardwire` to use an installed, running `cardwired` service. With this backend the GPU mode card shows cardwire's modes: Eco maps to Integrated, Standard to Hybrid, and Smart to cardwire's Smart, where Boreas leaves the decisions to cardwire (in cardwire 0.12 the dGPU stays off until you allow an app in cardwire). Optimized is not shown with this backend; cardwire's own `cardwire config battery-auto-switch` does that job. Firmware remains the default and the embedded eBPF helper remains available. The eBPF engine and `cardwired` cannot run together, so switching between them asks first and then handles the service: choosing eBPF while `cardwired` runs stops and disables it, choosing cardwire while it is stopped enables and starts it (`boreasctl gpu-backend ebpf --stop-cardwired`, `boreasctl gpu-backend cardwire --start-cardwired`); a failed switch puts the service and the previous engine back. Tested with cardwire 0.12.3 on a ROG Strix G713PV (Eco, Standard, Smart, leaving the backend, a reboot in Eco and in Smart). Setup, transitions and limits are in docs/gpu-engine.md
+- **eBPF GPU switching now goes through cardwire.** The built-in eBPF engine is gone. For Eco without a reboot, install [cardwire](https://github.com/OpenGamingCollective/cardwire) and pick it in the GPU engine row, or run `boreasctl gpu-backend cardwire`. Bazzite already ships it. If its service is stopped, Boreas asks before it starts it. With cardwire, Eco is Integrated, Standard is Hybrid, and Smart lets cardwire decide which apps may use the dGPU. Optimized is not offered there. cardwire works on Wayland only. Boreas's cardwire backend is tested with cardwire 0.12.3 on one ROG Strix G713PV. Radeon dGPUs are untested with it. The GPU engine row no longer says Experimental
+- **Your eBPF setting moves by itself.** On first start, a saved eBPF backend becomes cardwire, or Firmware when cardwire is not installed. On Firmware, Eco and Optimized become Standard. On cardwire, Optimized becomes Standard. A notice says so until you close it. `BOREAS_GPU_BACKEND=ebpf` now means cardwire
+- **Old helper files are removed.** The installer deletes the old GPU helper from `/usr/lib/boreas`. Files under `/etc/boreas` stay, and the installer says they are no longer used. Older Boreas versions still see this update in the app
+- **RTD3 status with cardwire.** The GPU card shows when the NVIDIA driver reports RTD3 as disabled or not supported. Before, only the eBPF engine showed it
 - **A refused GPU mode is no longer saved.** When Eco is refused (for example because a display is connected to the dGPU), the saved mode stays as it was, so the next boot or a backend switch does not ask for Eco again
+- **A shorter README.** Install details, the full feature table and the GPU and CPU details moved into `docs/`
 
 ## 0.1.12
 

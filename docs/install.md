@@ -1,0 +1,157 @@
+# Installing Boreas
+
+## Requirements
+
+- A systemd-based distribution.
+- A kernel with the asus-wmi and asus-armoury drivers.
+- Python 3.11 or newer.
+- PySide6 with Qt SVG, for the window.
+- Qt's Wayland plugin, for a sharp window on Wayland.
+- `kscreen-doctor`, for refresh rate control on KDE.
+- Your user in the `wheel` group.
+
+Install Python and PySide6 with your distribution's package manager. On Arch or CachyOS:
+
+```bash
+sudo pacman -S --needed python pyside6 qt6-svg qt6-wayland
+```
+
+The window and `boreasctl` talk to the service over a socket. Only root and the `wheel` group can open it.
+Debian and Ubuntu have no `wheel` group. Create it and add your user:
+
+```bash
+sudo groupadd wheel && sudo usermod -aG wheel $USER
+```
+
+Then log in again. The installer warns if the group is missing or your user is not in it.
+
+## Install from the repository
+
+```bash
+git clone https://github.com/Yusuf-Yonturk/boreas.git
+cd boreas
+sudo ./install.sh
+```
+
+Then open **Boreas** from the application menu, or run `boreas`.
+
+For eBPF GPU switching, install cardwire separately. Boreas uses its official `cardwired` daemon.
+Setup and limits are in [the cardwire backend](gpu-engine.md#cardwire-backend-d-bus).
+
+## Language and fonts
+
+The installer asks for the interface language.
+Enter keeps the previous choice. On a first install that is English.
+To skip the question, set the language up front:
+
+```bash
+sudo BOREAS_LANG=de ./install.sh
+```
+
+Each user can change the language later with the globe button in the window.
+
+| Language | Font package |
+|---|---|
+| Chinese, Japanese | `noto-fonts-cjk` |
+| Hindi, Arabic | `noto-fonts` |
+
+## Arch and CachyOS package
+
+The repository carries PKGBUILDs in `packaging/aur/`. With them pacman owns the files and can remove them again.
+`boreas-git` builds the latest code on `main`:
+
+```bash
+git clone https://github.com/Yusuf-Yonturk/boreas.git
+cd boreas/packaging/aur/boreas-git
+makepkg -si
+sudo boreas-setup enable
+```
+
+The package only puts the files in place.
+`sudo boreas-setup enable` hands the laptop to Boreas. It makes the same service changes as the installer.
+`sudo boreas-setup disable` gives the laptop back.
+After `disable`, Boreas stays off through updates until you run `enable` again.
+`sudo pacman -R boreas-git` runs the disable step for you.
+
+The package has no in-app update. To update, run `git pull` in the repository. Then run `makepkg -si` in the same folder again.
+
+### The CPU ceiling module as a package
+
+With a package install, the `boreas_smu` kernel module is a package of its own:
+
+```bash
+cd boreas/packaging/aur/boreas-smu-dkms
+makepkg -si
+sudo modprobe boreas_smu && sudo systemctl try-restart boreasd   # or reboot
+```
+
+Remove it with `sudo pacman -R boreas-smu-dkms`. More in [cpu-smu.md](cpu-smu.md).
+
+## What the installer changes
+
+- It masks `asusd`, `asus-shutdown`, `supergfxd` and `power-profiles-daemon`. It enables `boreasd`.
+- These services write the same sysfs files as Boreas. So only one of Boreas and asusctl can run at a time.
+- A plain `disable` is not enough. A udev rule starts asusd on every boot. The desktop starts power-profiles-daemon over D-Bus.
+- After that, the power profile menu in the KDE battery applet or GNOME quick settings is empty. Use Boreas to change the mode.
+- On first start the service takes over the current charge limit, keyboard brightness, panel overdrive, mode and GPU mode.
+- Fan curves and power limits set by another tool are not taken over. The mode starts with the firmware fan curves, the firmware power limits and the default CPU Boost policy.
+- `boreasd` runs as root. It listens on `/run/boreas.sock`, which belongs to the `wheel` group.
+- The service makes no network connections. The tray app asks GitHub for the latest release. To turn that off, see [Updating](#updating).
+- Settings live in `/etc/boreas/config.json`.
+
+## Handing the power profile back to the desktop
+
+To give the power profile back to the desktop for a while:
+
+```bash
+sudo systemctl stop boreasd && sudo systemctl unmask power-profiles-daemon && sudo systemctl start power-profiles-daemon
+```
+
+To give it back to Boreas:
+
+```bash
+sudo systemctl mask --now power-profiles-daemon && sudo systemctl start boreasd
+```
+
+Do not run both at the same time. The mask does not come back by itself, so run the second command when you are done.
+
+While the desktop has the power profile, turn off one of these two:
+
+- KDE's power profiles per AC and battery, in KDE Settings > Power Management.
+- Boreas's automatic mode on battery or AC.
+
+## Uninstall
+
+```bash
+sudo ./uninstall.sh
+```
+
+This removes Boreas and the masks the installer added. Those services come back.
+A service you had masked or disabled yourself before Boreas stays that way.
+If you first installed Boreas 0.1.7 or older, uninstall also unmasks services you masked yourself.
+Your settings stay in `/etc/boreas`.
+
+## Updating
+
+Boreas checks GitHub 10 seconds after it starts, then once a day.
+Each check only asks GitHub for the latest published release.
+
+When a newer version is out, the window shows **Update · Release notes · Hide**.
+
+- **Update** asks for your administrator password through pkexec. Boreas's helper downloads that release from GitHub and installs it as root. The app then restarts.
+- **Release notes** opens [CHANGELOG.md](../CHANGELOG.md).
+
+The helper installs only a release newer than the installed one.
+From 0.1.10 on, releases on GitHub are immutable. Once published, the source and the attachments cannot be swapped.
+
+To update by hand:
+
+```bash
+cd boreas
+git pull
+sudo ./install.sh
+```
+
+Then press **Quit** in the window and start `boreas` again.
+
+To turn the check off, use **Check for updates** in the tray menu. Or start Boreas with `BOREAS_NO_UPDATE_CHECK=1`.

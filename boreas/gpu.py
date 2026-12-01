@@ -38,8 +38,8 @@ PCI_ADDR = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 # Why Eco and Optimized are refused (the GUI translates these texts)
 NO_ECO = "Eco and Optimized are not supported on this device"
 NEEDS_NVIDIA = "Eco and Optimized need an NVIDIA dGPU"
-# A Radeon offload dGPU the installed eBPF helper says it can drive: the firmware path still refuses
-NEEDS_EBPF = "Eco and Optimized are offered here only through the eBPF engine"
+# Firmware cannot safely detach a Radeon offload dGPU.
+NEEDS_CARDWIRE = "Eco is offered here only through the cardwire backend"
 
 
 class GpuBusy(Exception):
@@ -83,11 +83,9 @@ def state() -> dict:
     pending = hw.read_int(hw.ARMOURY + "/pending_reboot")
     if pending is None:
         pending = hw.read_int(hw.ARMOURY + "/pending_reboot/current_value")
-    # Both engines can hide the dGPU's sysfs files in Eco. Selection itself keeps Eco
-    # available, while the embedded helper's availability remains a separate probe.
+    # cardwire can hide the dGPU's sysfs files in Eco. Selection keeps Eco available.
     capable = gpu_engine.selected() or eco_capable(eco_v)
     has_eco = capable and (eco is not None or gpu_engine.selected())
-    ebpf = gpu_engine.backend() == "ebpf" or eco_capable(eco_v) or amd_ebpf_supported()
     cardwire_available = cardwire_installed = cardwire_active = False
     if supported():
         try:
@@ -107,11 +105,10 @@ def state() -> dict:
         "mux": mux_v,
         "dgpu_disable": eco_v,
         "has_mux": mux is not None,
-        # Engine Eco never writes dgpu_disable, so it does not need the attribute.
+        # cardwire Eco never writes dgpu_disable, so it does not need the attribute.
         "has_eco": has_eco,
         "has_optimized": has_eco and gpu_engine.backend() != "cardwire",
         "has_smart": has_smart,
-        "ebpf_available": ebpf and os.path.isfile(gpu_engine.helper_path()),
         "cardwire_available": cardwire_available,
         "cardwire_installed": cardwire_installed,
         "cardwire_active": cardwire_active,
@@ -263,14 +260,6 @@ def amd_offload_present() -> bool:
     return _other_is_integrated_amd(devices[other])
 
 
-def amd_ebpf_supported() -> bool:
-    """The eBPF helper is installed, says it can drive a Radeon offload dGPU ("amd") and this
-    machine has one. The helper is probed only on such a machine, and the result is cached."""
-    if not amd_offload_present() or not os.path.isfile(gpu_engine.helper_path()):
-        return False
-    return "amd" in gpu_engine.helper_capabilities()
-
-
 def nvidia_driver_loaded() -> bool:
     return _loaded("nvidia")
 
@@ -328,10 +317,10 @@ def eco_capable(dgpu_disable: int | None) -> bool:
 
 def eco_refusal(st: dict) -> str | None:
     """Why Eco and Optimized cannot be chosen in this state() (None: they can)."""
-    if st.get("has_eco") or st.get("backend") in ("ebpf", "cardwire"):
-        return None  # Each engine applies its own Eco policy.
-    if st.get("ebpf_available") and amd_offload_present():
-        return NEEDS_EBPF  # firmware Eco would write dgpu_disable=1 with amdgpu bound; the helper can
+    if st.get("has_eco") or st.get("backend") == "cardwire":
+        return None  # cardwire applies its own Eco policy.
+    if amd_offload_present():
+        return NEEDS_CARDWIRE
     return NEEDS_NVIDIA if st.get("dgpu_disable") is not None else NO_ECO
 
 

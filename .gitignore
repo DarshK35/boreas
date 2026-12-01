@@ -4,12 +4,9 @@ __pycache__/
 tools/*.log
 tools/*.txt
 
-# Rust GPU engine build output
-gpu-engine/target/
-
 # Local test outputs
 outputs/
 
-# GPU helper: built by CI and attached to the GitHub Release; install.sh downloads it
-data/bin/boreas-gpu-engine
-data/bin/boreas-gpu-engine.sha256
+# Left behind by the retired built-in GPU helper (its Rust build output can be gigabytes)
+gpu-engine/
+data/bin/boreas-gpu-engine*

@@ -305,11 +305,9 @@ class MainWindow(QWidget):
         self.gpu_backend_seg = Segmented(self.set_gpu_backend)
         for key, label, tooltip in (
                 ("firmware", _("Firmware"), _("Eco through the laptop firmware; needs a reboot")),
-                ("ebpf", "eBPF", _("Boreas's built-in engine: Eco without a reboot")),
                 ("cardwire", "cardwire", _("Uses the installed cardwire service: Eco without a reboot"))):
             self.gpu_backend_seg.add(key, label).setToolTip(tooltip)
-        self.gpu_backend_row = row(_("GPU engine") + " · " + _("Experimental"),
-                                   self.gpu_backend_seg, height=SEG_ROW)
+        self.gpu_backend_row = row(_("GPU engine"), self.gpu_backend_seg, height=SEG_ROW)
         lay.addWidget(self.gpu_backend_row)
         self.gpu_card = card_
         cl.addWidget(card_)
@@ -831,15 +829,14 @@ class MainWindow(QWidget):
             elif target == "eco" and active != "eco":
                 text += " · " + _("dGPU in use, will be applied on the next boot")
             backend = g.get("backend")
-            if backend in ("ebpf", "cardwire"):
+            if backend == "cardwire":
                 engine = g.get("engine") or {}
-                name = "eBPF" if backend == "ebpf" else "cardwire"
                 policy = _("Smart") if engine.get("policy") == "smart" else str(engine.get("policy", "?"))
-                text = tr_msg(g.get("backend_error") or "") or (name + " · " + policy
+                text = tr_msg(g.get("backend_error") or "") or ("cardwire · " + policy
                     + " · " + str(engine.get("power_state") or "?")
                     + " / " + str(engine.get("runtime_status") or "?"))
                 rtd3 = engine.get("rtd3_status")
-                if backend == "ebpf" and rtd3 and any(word in rtd3.lower() for word in ("disabled", "not supported")):
+                if rtd3 and any(word in rtd3.lower() for word in ("disabled", "not supported")):
                     text += " · RTD3: " + rtd3
                 # In Smart cardwire blocks the dGPU per process: holders of the device node
                 # (the compositor, Steam) do not keep it awake, so the count would mislead.
@@ -1069,14 +1066,7 @@ class MainWindow(QWidget):
         if backend == self._held("gpu_backend", g.get("backend")):
             return
         flags = {}
-        if backend == "ebpf" and backend != g.get("backend") and g.get("cardwire_active"):
-            r = QMessageBox.question(self, _("GPU engine"), _("The eBPF engine cannot run together with cardwired. Boreas will stop and disable the cardwired service. Continue?"))
-            if r != QMessageBox.Yes:
-                if self.status:
-                    self.render()
-                return
-            flags["stop_cardwired"] = True
-        elif backend == "cardwire" and g.get("cardwire_installed") and not g.get("cardwire_active") and not g.get("cardwire_available"):
+        if backend == "cardwire" and g.get("cardwire_installed") and not g.get("cardwire_active") and not g.get("cardwire_available"):
             r = QMessageBox.question(self, _("GPU engine"), _("cardwired is not running. Boreas will enable and start the cardwired service. Continue?"))
             if r != QMessageBox.Yes:
                 if self.status:

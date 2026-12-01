@@ -1030,9 +1030,9 @@ class TestHeldSelection(CardwireIsolation):
                   "users": ["systemd(1)", "systemd-logind(900)", "nvidia-powerd(1200)",
                             "kwin_wayland(1500)", "Xwayland(1600)", "steam(4000)"]}
         w.status = {**self.STATUS, "gpu": {"mode": "standard", "has_mux": True, "has_eco": True,
-                                           "pending_reboot": False, "backend": "ebpf", "engine": engine}}
+                                           "pending_reboot": False, "backend": "cardwire", "engine": engine}}
         w.render()
-        self.assertEqual(w.gpu_label.text(), "eBPF · standard · D3cold / suspended · 3 süreç dGPU'yu kullanıyor")
+        self.assertEqual(w.gpu_label.text(), "cardwire · standard · D3cold / suspended · 3 süreç dGPU'yu kullanıyor")
         self.assertEqual(w.gpu_label.toolTip(), ", ".join(engine["users"]))  # the PIDs stay reachable
         engine["users"] = ["systemd(1)", "kwin_wayland(1500)"]
         w.render()
@@ -1042,7 +1042,7 @@ class TestHeldSelection(CardwireIsolation):
         self.assertTrue(w.gpu_label.text().endswith(" · dGPU'yu yalnızca sistem servisleri tutuyor"))
         engine["users"] = []
         w.render()
-        self.assertEqual(w.gpu_label.text(), "eBPF · standard · D3cold / suspended")
+        self.assertEqual(w.gpu_label.text(), "cardwire · standard · D3cold / suspended")
         self.assertEqual(w.gpu_label.toolTip(), "")
 
     def test_failed_action_shows_real_state(self):
@@ -1086,7 +1086,7 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.w = A.MainWindow()
         self.w.status = {**TestHeldSelection.STATUS, "gpu": {
             "mode": "standard", "has_mux": True, "has_eco": True, "pending_reboot": False,
-            "backend": "firmware", "ebpf_available": False, "cardwire_available": False}}
+            "backend": "firmware", "cardwire_available": False}}
         self.w.busy = False
         self.jobs.clear()
         self.buttons = {b.property("key"): b for b in self.w.gpu_backend_seg.buttons()}
@@ -1119,9 +1119,7 @@ class TestGpuBackendSelection(CardwireIsolation):
         for backend, has_eco, has_optimized, expected in (
                 ("cardwire", True, False, {"eco", "standard", "ultimate"}),
                 ("firmware", True, True, {"eco", "standard", "optimized", "ultimate"}),
-                ("ebpf", True, True, {"eco", "standard", "optimized", "ultimate"}),
-                ("firmware", False, False, {"standard", "ultimate"}),
-                ("ebpf", False, False, {"standard", "ultimate"})):
+                ("firmware", False, False, {"standard", "ultimate"})):
             with self.subTest(backend=backend, has_eco=has_eco):
                 self.render_gpu(backend=backend, has_eco=has_eco, has_optimized=has_optimized, has_smart=False)
                 self.w._build_tray_menu()
@@ -1130,7 +1128,7 @@ class TestGpuBackendSelection(CardwireIsolation):
                                  {"GPU: " + i18n._(dict(A.GPU_LABELS)[key]) for key in expected})
 
     def test_missing_optimized_capability_uses_legacy_eco_rule_on_button_and_tray(self):
-        for backend in ("firmware", "ebpf", "cardwire"):
+        for backend in ("firmware", "cardwire"):
             for has_eco in (False, True):
                 with self.subTest(backend=backend, has_eco=has_eco):
                     self.w.status["gpu"].pop("has_optimized", None)
@@ -1185,8 +1183,6 @@ class TestGpuBackendSelection(CardwireIsolation):
             combinations = (
                 ("firmware", False, False, False, {"standard", "ultimate"}),
                 ("firmware", True, True, False, {"eco", "standard", "optimized", "ultimate"}),
-                ("ebpf", False, False, False, {"standard", "ultimate"}),
-                ("ebpf", True, True, False, {"eco", "standard", "optimized", "ultimate"}),
                 ("cardwire", True, False, False, {"eco", "standard", "ultimate"}),
                 ("cardwire", True, False, True, {"eco", "standard", "smart", "ultimate"}),
                 # Older daemons can still report all five modes.
@@ -1304,31 +1300,14 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.assertTrue(self.w.gpu_backend_row.isHidden())
         self.assertTrue(self.w.gpu_backend_div.isHidden())
 
-    def test_ebpf_available_shows_firmware_and_ebpf(self):
-        self.render_gpu(ebpf_available=True)
-        self.assertEqual(self.shown(), {"firmware", "ebpf"})
-        self.assertFalse(self.w.gpu_backend_row.isHidden())
-        self.assertFalse(self.w.gpu_backend_div.isHidden())
-
     def test_cardwire_available_shows_firmware_and_cardwire(self):
         self.render_gpu(cardwire_available=True)
         self.assertEqual(self.shown(), {"firmware", "cardwire"})
         self.assertFalse(self.w.gpu_backend_row.isHidden())
         self.assertFalse(self.w.gpu_backend_div.isHidden())
 
-    def test_running_cardwired_keeps_ebpf_visible_and_selected_ebpf_shows_all_three(self):
-        self.render_gpu(ebpf_available=True, cardwire_available=True)
-        self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
-        self.render_gpu(backend="ebpf", ebpf_available=True, cardwire_available=True)
-        self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
-        self.render_gpu(backend="firmware")
-        self.render_gpu(ebpf_available=False, cardwire_available=False)
-        self.assertEqual(self.shown(), {"firmware"})
-        self.assertTrue(self.w.gpu_backend_row.isHidden())
-        self.assertTrue(self.w.gpu_backend_div.isHidden())
-
     def test_current_engine_stays_visible_when_unavailable(self):
-        for backend in ("ebpf", "cardwire"):
+        for backend in ("cardwire",):
             with self.subTest(backend=backend):
                 self.render_gpu(backend=backend)
                 self.assertEqual(self.shown(), {"firmware", backend})
@@ -1382,9 +1361,9 @@ class TestGpuBackendSelection(CardwireIsolation):
         call.assert_called_once_with("set_gpu_backend", timeout=90, backend="cardwire")
 
     def test_click_selected_backend_sends_no_request(self):
-        for backend in ("firmware", "ebpf", "cardwire"):
+        for backend in ("firmware", "cardwire"):
             with self.subTest(backend=backend):
-                self.render_gpu(backend=backend, ebpf_available=True, cardwire_available=True)
+                self.render_gpu(backend=backend, cardwire_available=True)
                 self.buttons[backend].click()
                 self.assertEqual(self.checked(), {backend})
                 self.assertEqual(self.jobs, [])
@@ -1413,31 +1392,12 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.assertEqual(self.checked(), {"firmware"})
         self.assertEqual(self.w.hold, {})
 
-    def test_ebpf_is_offered_while_cardwired_runs_when_available_or_selected(self):
-        for backend in ("cardwire", "firmware"):
-            for ebpf_available in (True, False):
-                with self.subTest(backend=backend, ebpf_available=ebpf_available):
-                    self.render_gpu(backend=backend, has_optimized=backend == "firmware",
-                                    ebpf_available=ebpf_available, cardwire_available=True)
-                    expected = {"firmware", "cardwire"} | ({"ebpf"} if ebpf_available else set())
-                    self.assertEqual(self.shown(), expected)
-        # cardwired stopped: eBPF can be selected again from either backend
-        self.render_gpu(backend="cardwire", has_optimized=False, ebpf_available=True, cardwire_available=False)
-        self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
-        self.render_gpu(backend="firmware", has_optimized=True, ebpf_available=True, cardwire_available=False)
-        self.assertEqual(self.shown(), {"firmware", "ebpf"})
-        # eBPF already selected: its button never disappears
-        self.render_gpu(backend="ebpf", has_optimized=True, ebpf_available=True, cardwire_available=True)
-        self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
-
-    def test_firmware_and_ebpf_clicks_send_their_backend_keys(self):
-        for backend in ("firmware", "ebpf"):
+    def test_firmware_click_sends_its_backend_key(self):
+        for backend in ("firmware",):
             with self.subTest(backend=backend):
                 self.w.hold.clear()
                 self.jobs.clear()
-                # eBPF is only on offer from cardwire once cardwired has stopped
-                self.render_gpu(backend="cardwire", has_optimized=False, ebpf_available=True,
-                                cardwire_available=backend != "ebpf")
+                self.render_gpu(backend="cardwire", has_optimized=False, cardwire_available=True)
                 self.buttons[backend].click()
                 self.assertEqual(self.checked(), {backend})
                 self.assertEqual(len(self.jobs), 1)
@@ -1447,21 +1407,29 @@ class TestGpuBackendSelection(CardwireIsolation):
 
     def test_missing_cardwire_availability_is_treated_as_false(self):
         del self.w.status["gpu"]["cardwire_available"]
-        self.render_gpu(ebpf_available=True)
-        self.assertEqual(self.shown(), {"firmware", "ebpf"})
-        self.assertFalse(self.w.gpu_backend_row.isHidden())
+        self.render_gpu()
+        self.assertEqual(self.shown(), {"firmware"})
+        self.assertTrue(self.w.gpu_backend_row.isHidden())
         self.render_gpu(backend="cardwire")
-        self.assertEqual(self.shown(), {"firmware", "ebpf", "cardwire"})
+        self.assertEqual(self.shown(), {"firmware", "cardwire"})
         self.assertEqual(self.checked(), {"cardwire"})
 
-    def test_rtd3_status_is_only_shown_for_ebpf(self):
-        engine = {"policy": "standard", "power_state": "D0", "runtime_status": "active",
-                  "rtd3_status": "Runtime D3 status: Not supported"}
-        self.render_gpu(backend="ebpf", engine=engine)
-        self.assertEqual(self.w.gpu_label.text(),
-                         "eBPF · standard · D0 / active · RTD3: Runtime D3 status: Not supported")
-        self.render_gpu(backend="cardwire")
-        self.assertEqual(self.w.gpu_label.text(), "cardwire · standard · D0 / active")
+    def test_rtd3_status_is_shown_for_cardwire_when_disabled_or_unsupported(self):
+        engine = {"policy": "standard", "power_state": "D0", "runtime_status": "active"}
+        for rtd3 in ("Not supported", "Disabled by default"):
+            with self.subTest(rtd3=rtd3):
+                engine["rtd3_status"] = rtd3
+                self.render_gpu(backend="cardwire", engine=engine)
+                self.assertEqual(self.w.gpu_label.text(),
+                                 "cardwire · standard · D0 / active · RTD3: " + rtd3)
+        for rtd3 in (None, "Enabled (fine-grained)"):
+            with self.subTest(rtd3=rtd3):
+                engine["rtd3_status"] = rtd3
+                self.render_gpu(backend="cardwire", engine=engine)
+                self.assertEqual(self.w.gpu_label.text(), "cardwire · standard · D0 / active")
+        engine["rtd3_status"] = "Disabled"
+        self.render_gpu(backend="firmware")
+        self.assertNotIn("RTD3:", self.w.gpu_label.text())
 
     def test_cardwire_backend_error_is_translated(self):
         self.render_gpu(backend="cardwire", has_optimized=False,
@@ -1469,14 +1437,12 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.assertEqual(self.w.gpu_label.text(), "cardwire çalışmıyor: kurun ve cardwired.service'i etkinleştirin")
 
     def test_labels_and_tooltips_are_localized(self):
-        self.assertEqual([b.text() for b in self.w.gpu_backend_seg.buttons()], ["Firmware", "eBPF", "cardwire"])
-        self.assertEqual(self.w.gpu_backend_row.layout().itemAt(0).widget().text(), "GPU motoru · Deneysel")
+        self.assertEqual([b.text() for b in self.w.gpu_backend_seg.buttons()], ["Firmware", "cardwire"])
+        self.assertEqual(self.w.gpu_backend_row.layout().itemAt(0).widget().text(), "GPU motoru")
         self.assertEqual(self.buttons["firmware"].toolTip(),
                          "Laptop firmware'i üzerinden Eco; yeniden başlatma gerekir")
-        self.assertEqual(self.buttons["ebpf"].toolTip(), "Boreas'ın dahili motoru: yeniden başlatmadan Eco")
         self.assertEqual(self.buttons["cardwire"].toolTip(),
                          "Kurulu cardwire servisini kullanır: yeniden başlatmadan Eco")
-
 
     def test_installed_stopped_cardwire_button_is_offered(self):
         self.render_gpu(cardwire_installed=True, cardwire_active=False, cardwire_available=False)
@@ -1484,24 +1450,14 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.assertFalse(self.w.gpu_backend_row.isHidden())
         self.assertFalse(self.w.gpu_backend_div.isHidden())
 
-    def test_ebpf_stays_visible_with_active_cardwired_from_both_backends(self):
-        for backend in ('firmware', 'cardwire'):
-            with self.subTest(backend=backend):
-                self.render_gpu(backend=backend, ebpf_available=True, cardwire_available=True,
-                                cardwire_installed=True, cardwire_active=True)
-                self.assertEqual(self.shown(), {'firmware', 'ebpf', 'cardwire'})
-        self.question.assert_not_called()
-
     def assert_confirmation(self, backend, answer):
-        previous = 'cardwire' if backend == 'ebpf' else 'ebpf'
-        self.render_gpu(backend=previous, ebpf_available=True, cardwire_installed=True,
-                        cardwire_active=backend == 'ebpf', cardwire_available=backend == 'ebpf')
+        previous = 'firmware'
+        self.render_gpu(backend=previous, cardwire_installed=True,
+                        cardwire_active=False, cardwire_available=False)
         self.question.side_effect = None
         self.question.return_value = answer
         self.buttons[backend].click()
-        text = ('The eBPF engine cannot run together with cardwired. Boreas will stop and disable the cardwired service. Continue?'
-                if backend == 'ebpf' else
-                'cardwired is not running. Boreas will enable and start the cardwired service. Continue?')
+        text = 'cardwired is not running. Boreas will enable and start the cardwired service. Continue?'
         self.question.assert_called_once_with(self.w, i18n._('GPU engine'), i18n._(text))
         if answer == A.QMessageBox.Yes:
             self.assertEqual(len(self.jobs), 1)
@@ -1509,21 +1465,12 @@ class TestGpuBackendSelection(CardwireIsolation):
             self.assertEqual(self.w.hold['gpu_backend'][0], backend)
             with patch.object(A, 'call', return_value={}) as call:
                 self.jobs[0][0]()
-            flags = {'stop_cardwired': True} if backend == 'ebpf' else {'start_cardwired': True}
+            flags = {'start_cardwired': True}
             call.assert_called_once_with('set_gpu_backend', timeout=90, backend=backend, **flags)
         else:
             self.assertEqual(self.jobs, [])
             self.assertEqual(self.w.hold, {})
             self.assertEqual(self.checked(), {previous})
-
-    def test_ebpf_confirmation_yes_sends_stop_flag(self):
-        self.assert_confirmation('ebpf', A.QMessageBox.Yes)
-
-    def test_ebpf_confirmation_no_restores_previous_selection(self):
-        self.assert_confirmation('ebpf', A.QMessageBox.No)
-
-    def test_ebpf_confirmation_closed_sends_nothing(self):
-        self.assert_confirmation('ebpf', A.QMessageBox.Cancel)
 
     def test_cardwire_confirmation_yes_sends_start_flag(self):
         self.assert_confirmation('cardwire', A.QMessageBox.Yes)
@@ -1535,28 +1482,28 @@ class TestGpuBackendSelection(CardwireIsolation):
         self.assert_confirmation('cardwire', A.QMessageBox.Cancel)
 
     def test_firmware_click_with_service_state_never_confirms_or_sends_flags(self):
-        for previous in ('ebpf', 'cardwire'):
+        for previous in ('cardwire',):
             for active in (True, False):
                 with self.subTest(previous=previous, active=active):
                     self.jobs.clear()
                     self.w.hold.clear()
-                    self.render_gpu(backend=previous, ebpf_available=True, cardwire_installed=True,
+                    self.render_gpu(backend=previous, cardwire_installed=True,
                                     cardwire_active=active, cardwire_available=active)
-                    self.assertEqual(self.shown(), {'firmware', 'ebpf', 'cardwire'})
+                    self.assertEqual(self.shown(), {'firmware', 'cardwire'})
                     self.buttons['firmware'].click()
                     with patch.object(A, 'call', return_value={}) as call:
                         self.jobs[0][0]()
                     call.assert_called_once_with('set_gpu_backend', timeout=90, backend='firmware')
         self.question.assert_not_called()
 
-    def test_available_cardwire_and_inactive_service_ebpf_clicks_have_no_flags(self):
-        for backend in ('ebpf', 'cardwire'):
+    def test_available_cardwire_clicks_have_no_flags(self):
+        for backend in ('cardwire',):
             with self.subTest(backend=backend):
                 self.jobs.clear()
                 self.w.hold.clear()
-                self.render_gpu(backend='firmware', ebpf_available=True, cardwire_installed=True,
+                self.render_gpu(backend='firmware', cardwire_installed=True,
                                 cardwire_active=backend == 'cardwire', cardwire_available=True)
-                self.assertEqual(self.shown(), {'firmware', 'ebpf', 'cardwire'})
+                self.assertEqual(self.shown(), {'firmware', 'cardwire'})
                 self.buttons[backend].click()
                 with patch.object(A, 'call', return_value={}) as call:
                     self.jobs[0][0]()

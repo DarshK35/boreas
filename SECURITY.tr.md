@@ -3,9 +3,9 @@
 [English](SECURITY.md) · **Türkçe**
 
 Boreas root olarak çalışan bir servis (`boreasd`) kurar, laptopun donanım yazılımı arayüzlerine yazar ve
-bir çekirdek modülü (`boreas-smu`) ile bir eBPF yardımcısı (`boreas-gpu-engine`) yükleyebilir. Bunlardan
-birindeki bir açık, sıradan bir masaüstü uygulamasındaki hatadan daha önemli olabilir; bu yüzden lütfen
-özelden bildirin.
+bir çekirdek modülü (`boreas-smu`) yükleyebilir. GPU arka uçları firmware ve cardwire'dır. eBPF GPU geçişi,
+ayrıca kurulan resmî `cardwired` servisini sistem D-Bus'ı üzerinden kullanır. Bu yollardaki bir açık,
+sıradan bir masaüstü uygulamasındaki hatadan daha önemli olabilir; bu yüzden lütfen özelden bildirin.
 
 ## Desteklenen sürümler
 
@@ -36,8 +36,7 @@ Eklemeniz işe yarayacak bilgiler:
   ayarlarını değiştirebilmesi ya da pkexec ile `boreas-setup` çalıştırabilmesi
 - kurulum betiği, uygulama içi güncelleme ya da servis üzerinden root olarak kod çalıştırmak veya dosya
   yazmak
-- çekirdek modülüne ya da eBPF yardımcısına okumaması veya yazmaması gereken bir şeyi okutmak ya da
-  yazdırmak
+- çekirdek modülüne okumaması veya yazmaması gereken bir şeyi okutmak ya da yazdırmak
 - uygulama içi güncellemenin yayımlanan sürümden başka bir şey kurması
 
 Belirli bir laptopta kötü davranan fan, güç ya da sıcaklık ayarları güvenlik sorunu değil, hatadır: bunlar

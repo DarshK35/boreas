@@ -35,9 +35,9 @@ check() {
 
 package() {
     cd boreas
-    # files only: no download, no service is touched. The optional eBPF GPU helper is not part
-    # of this package. BOREAS_PACKAGED switches the in-app update off; pacman updates Boreas.
-    DESTDIR="$pkgdir" BOREAS_GPU_ENGINE=none BOREAS_PACKAGED=aur-git sh ./install.sh --files-only
+    # Files only: no service is touched. BOREAS_PACKAGED switches the in-app update off;
+    # pacman updates Boreas.
+    DESTDIR="$pkgdir" BOREAS_PACKAGED=aur-git sh ./install.sh --files-only
     install -Dm644 README.md "$pkgdir/usr/share/doc/boreas/README.md"
     install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/boreas/CHANGELOG.md"
 }

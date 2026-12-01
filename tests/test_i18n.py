@@ -163,9 +163,7 @@ class TestLookup(unittest.TestCase):
 
     def test_gpu_engine_errors_are_translated(self):
         """What the GPU card and the backend switch can show must not stay in English."""
-        with open(os.path.join(ROOT, "boreas/gpu_engine.py"), encoding="utf-8") as fh:
-            raised = re.findall(r'raise OSError\("([^"]+)"\)', fh.read())
-        shown = [t for t in raised if not t.startswith(("Boreas GPU engine response", "Could not reset", "Could not restore nvidia-powerd after"))]
+        shown = []
         def message(node):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 return [node.value]
@@ -180,10 +178,9 @@ class TestLookup(unittest.TestCase):
             if (isinstance(node, ast.Call) and getattr(node.func, "id", None) in ("OSError", "ValueError")
                     and node.args):
                 shown += message(node.args[0])
-        shown += ["Leave Ultimate and reboot before selecting the eBPF engine", "GPU switching is not supported on this device",
-                  "The eBPF engine needs an NVIDIA dGPU", "Eco and Optimized need an NVIDIA dGPU",
+        shown += ["GPU switching is not supported on this device", "Eco and Optimized need an NVIDIA dGPU",
                   "Eco and Optimized are not supported on this device",
-                  "Eco and Optimized are offered here only through the eBPF engine",
+                  "Eco is offered here only through the cardwire backend",
                   "Backend transition could not be applied immediately", "No such fan: turbine", "Invalid value for ppt"]
         self.assertGreaterEqual(len(shown), 14)
         for lang in ORDER:
@@ -192,23 +189,29 @@ class TestLookup(unittest.TestCase):
                 self.assertNotEqual(i18n.tr_msg(text), text, f"{lang}: {text}")
 
     def test_cardwire_transition_guidance_and_nested_errors_are_translated(self):
-        stop = "Stop cardwired first (sudo systemctl disable --now cardwired), then select the eBPF engine, or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)"
-        suffix = "; to return to the eBPF engine stop cardwired first"
         error = "cardwire D-Bus request failed: Invalid cardwire D-Bus response"
         for lang in ORDER:
             i18n.set_language(lang)
-            self.assertNotEqual(i18n.tr_msg(stop), stop)
-            for text in ("Backend rollback failed: " + error + suffix,
-                         error + "; rollback failed: " + error + suffix,
+            for text in ("Backend rollback failed: " + error,
+                         error + "; rollback failed: " + error,
                          "Could not change the GPU mode: " + error):
                 translated = i18n.tr_msg(text)
                 self.assertNotEqual(translated, text)
                 self.assertNotIn("cardwire D-Bus request failed", translated)
                 self.assertNotIn("Invalid cardwire D-Bus response", translated)
-                self.assertNotIn("to return to the eBPF engine stop cardwired first", translated)
+
+    def test_retired_backend_notice_is_translated_in_every_language(self):
+        notice = "The built-in eBPF GPU engine was removed. eBPF GPU switching now uses cardwire: install cardwire and pick it as the GPU backend."
+        self.assertEqual(set(MESSAGES[notice]), set(ORDER))
+        for lang in ORDER:
+            with self.subTest(lang=lang):
+                i18n.set_language(lang)
+                self.assertTrue(MESSAGES[notice][lang].strip())
+                self.assertNotEqual(MESSAGES[notice][lang], notice)
+                self.assertEqual(i18n.tr_msg(notice), MESSAGES[notice][lang])
 
     def test_cardwire_backend_errors_are_translated_in_every_language(self):
-        shown = ["GPU backend must be 'firmware', 'ebpf' or 'cardwire'",
+        shown = ["GPU backend must be 'firmware' or 'cardwire'",
                  "cardwire is not running: install it and enable cardwired.service",
                  "cardwire does not offer Integrated mode on this device",
                  "Leave firmware Eco and reboot before selecting cardwire",
@@ -275,8 +278,7 @@ class TestLookup(unittest.TestCase):
 
     def test_cardwire_saved_mode_and_startup_guidance_in_all_languages(self):
         shown = ["cardwired is starting; try again in a few seconds",
-                 "cardwire will block the dGPU again at its next start: start cardwired so Boreas can switch it to Hybrid, or disable it (sudo systemctl disable cardwired)",
-                 "Choose Standard in Boreas first, then stop cardwired (sudo systemctl disable --now cardwired) and select the eBPF engine, or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)"]
+                 "cardwire will block the dGPU again at its next start: start cardwired so Boreas can switch it to Hybrid, or disable it (sudo systemctl disable cardwired)"]
         source = ""
         for path in ("boreas/gpu_cardwire.py", "boreas/daemon.py"):
             with open(os.path.join(ROOT, path), encoding="utf-8") as stream:
@@ -319,13 +321,9 @@ class TestLookup(unittest.TestCase):
 
     def test_confirmed_backend_switch_messages_in_every_language(self):
         shown = (
-            "The eBPF engine cannot run together with cardwired. Boreas will stop and disable the cardwired service. Continue?",
             "cardwired is not running. Boreas will enable and start the cardwired service. Continue?",
-            "Choose Standard in Boreas first, then stop cardwired (sudo systemctl disable --now cardwired) and select the eBPF engine, or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)",
-            "Stop cardwired first (sudo systemctl disable --now cardwired), then select the eBPF engine, or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)",
             "cardwire is not running: install it and enable cardwired.service, or let Boreas start it (boreasctl gpu-backend cardwire --start-cardwired)",
             "cardwired did not answer on D-Bus after it was started",
-            "cardwired is still running after Boreas stopped it",
             "cardwired service operation failed",
             "cardwired service operation timed out",
             "cardwired service operation failed: {error}",

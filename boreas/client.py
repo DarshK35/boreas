@@ -45,7 +45,7 @@ USAGE = """usage: boreasctl COMMAND
   status                  status (JSON)
   mode silent|balanced|turbo|next|prev|<id>
   gpu eco|standard|optimized|ultimate|smart
-  gpu-backend firmware|ebpf|cardwire [--stop-cardwired|--start-cardwired]
+  gpu-backend firmware|cardwire [--start-cardwired]
   charge 40..100          charge limit
   kbd 0..3                keyboard backlight
   cputemp 75..95|default  CPU temperature target of the active mode
@@ -79,9 +79,7 @@ def main(argv: list[str] | None = None) -> int:
         elif a[0] == "gpu-backend" and len(a) > 1:
             backend, flags = a[1].lower(), {}
             if len(a) > 2:
-                if a[2:] == ["--stop-cardwired"] and backend == "ebpf":
-                    flags["stop_cardwired"] = True
-                elif a[2:] == ["--start-cardwired"] and backend == "cardwire":
+                if a[2:] == ["--start-cardwired"] and backend == "cardwire":
                     flags["start_cardwired"] = True
                 else:
                     print("error: invalid gpu-backend option", file=sys.stderr)

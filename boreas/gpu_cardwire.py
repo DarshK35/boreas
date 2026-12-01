@@ -433,8 +433,21 @@ class Client:
             self.users_cache = (time.monotonic(), users)
         users = self.users_cache[1]
         return {"policy": {0: "eco", 1: "standard", 3: "smart"}[mode], "cardwire_mode": mode,
-                "power_state": power, "runtime_status": runtime,
+                "power_state": power, "runtime_status": runtime, "rtd3_status": self._rtd3_status(device),
                 "users": users, "device": dict(device)}
+
+    def _rtd3_status(self, device):
+        if device["vendor"] != "nvidia":
+            return None
+        try:
+            with open(hw.p("/proc/driver/nvidia/gpus/" + device["pci"] + "/power")) as stream:
+                for line in stream:
+                    name, sep, value = line.partition(":")
+                    if sep and name.strip() == "Runtime D3 status":
+                        return value.strip() or None
+        except OSError:
+            pass
+        return None
 
     def _write_mode(self, mode):
         self.mode_written = True  # Even a failed reply can follow an applied write.

@@ -19,7 +19,7 @@ os.environ["BOREAS_SOCKET"] = TMP + "/boreas.sock"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from boreas import aura, config, daemon, fans, gpu, hw, ryzen  # noqa: E402
-from boreas import client  # noqa: E402
+from boreas import client, i18n  # noqa: E402
 try:
     from .test_gpu_engine import CardwireIsolation
 except ImportError:
@@ -130,6 +130,14 @@ def build_tree():
 class Base(CardwireIsolation):
     def setUp(self):
         super().setUp()
+        # These modules may have been imported before this test module set its environment.
+        for obj, name, value in ((hw, "ROOT", R),
+                                  (config.Config.__init__, "__defaults__", (TMP + "/etc/config.json",)),
+                                  (daemon, "SOCKET", TMP + "/boreas.sock"),
+                                  (client, "SOCKET", TMP + "/boreas.sock")):
+            patcher = patch.object(obj, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         build_tree()
         try:
             os.remove(os.environ["BOREAS_CONFIG"])
@@ -151,8 +159,8 @@ class TestCardwireHermetic(Base):
         self.assertFalse(gpu.gpu_cardwire.available())
         self.run.assert_not_called()
 
-    def test_ebpf_state_does_not_probe_host_cardwire(self):
-        with patch.dict(os.environ, BOREAS_GPU_BACKEND="ebpf"), \
+    def test_cardwire_state_does_not_probe_host_cardwire(self):
+        with patch.dict(os.environ, BOREAS_GPU_BACKEND="cardwire"), \
                 patch.object(gpu.gpu_engine, "get", return_value=Mock(
                     request=Mock(return_value={"policy": "standard", "runtime_status": "active"}))):
             self.assertEqual(gpu.state()["mode"], "standard")
@@ -469,13 +477,12 @@ class TestPowerSource(Base):
 
 class TestGpu(Base):
     def test_saved_smart_on_other_backends_falls_back_to_standard_once(self):
-        for backend in ("firmware", "ebpf"):
+        for backend in ("firmware",):
             with self.subTest(backend=backend):
                 d = TestDaemon.make(self)
                 d.cfg["gpu_target"], d.cfg["gpu_backend"] = gpu.SMART, backend
                 gpu.gpu_engine.set_config_backend(backend)
-                with patch.object(gpu.gpu_engine.Engine, "request", return_value={"policy": "standard"}), \
-                        patch.object(gpu, "set_eco") as eco, \
+                with patch.object(gpu, "set_eco") as eco, \
                         patch.object(d, "set_notice", wraps=d.set_notice) as notice:
                     self.assertEqual(d.apply_gpu_target(gpu.SMART), {})
                     self.assertEqual(d.cfg["gpu_target"], gpu.STANDARD)
@@ -579,7 +586,6 @@ class TestGpu(Base):
         self.assertTrue(d.apply_gpu_target(gpu.ULTIMATE, explicit=True)["reboot"])
         self.assertEqual(get(f"{ARM}/gpu_mux_mode/current_value"), "0")
 
-
     def test_pending_reboot_plain_file_keeps_ultimate_target(self):
         # Kernel 7.3 asus-armoury: pending_reboot is a plain file, not a directory
         gpu._run = lambda *a: True
@@ -616,7 +622,6 @@ class TestGpu(Base):
         d.tick()
         self.assertEqual(get(f"{ARM}/gpu_mux_mode/current_value"), "0")
         self.assertEqual(get(f"{ARM}/pending_reboot/current_value"), "0")
-
 
     def _gpu_calls(self, run_ok=lambda cmd: True):
         calls = []
@@ -819,7 +824,7 @@ class TestGpu(Base):
         self.assertEqual(get(f"{ARM}/gpu_mux_mode/current_value"), "0")
 
     def test_ultimate_stops_on_any_other_error_leaving_eco(self):
-        # only a slow dGPU is let through; a refusal (eBPF helper, firmware) still reaches the user
+        # only a slow dGPU is let through; a refusal (cardwire, firmware) still reaches the user
         with patch.object(gpu, "set_eco", side_effect=OSError("GPU engine rejected request")):
             with self.assertRaises(OSError):
                 gpu.set_mux(True)
@@ -1004,8 +1009,8 @@ class TestGpu(Base):
             daemon.subprocess.run = orig
         self.assertEqual(len(ran), 1)
 
-    def test_gpu_temp_with_ebpf_follows_the_engine_state(self):
-        # eBPF backend: the helper's own status says whether the dGPU is awake. nvidia-smi runs
+    def test_gpu_temp_with_cardwire_follows_the_engine_state(self):
+        # cardwire backend: the service's status says whether the dGPU is awake. nvidia-smi runs
         # only in the standard policy with the device active; never in eco, never to wake it up
         put(R + "/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de")
         put(R + "/sys/bus/pci/devices/0000:01:00.0/class", "0x030000")
@@ -1018,7 +1023,7 @@ class TestGpu(Base):
         self.addCleanup(gpu.gpu_engine.set_config_backend, None)
         try:
             d = daemon.Daemon(config.Config())  # start-up applies the configured backend (firmware)
-            gpu.gpu_engine.set_config_backend("ebpf")
+            gpu.gpu_engine.set_config_backend("cardwire")
             d.gpu_temp_cache = (0.0, None)
             awake = {"engine": {"policy": "standard", "power_state": "D0", "runtime_status": "active"}}
             self.assertEqual(d.gpu_temp(awake), 75)
@@ -1029,7 +1034,7 @@ class TestGpu(Base):
             eco = {"engine": {"policy": "eco", "power_state": "D0", "runtime_status": "active"}}
             self.assertIsNone(d.gpu_temp(eco))
             d.gpu_temp_cache = (0.0, None)
-            self.assertIsNone(d.gpu_temp({"engine": None}))  # helper not answering
+            self.assertIsNone(d.gpu_temp({"engine": None}))  # service not answering
         finally:
             daemon.subprocess.run = orig
         self.assertEqual(len(ran), 1)
@@ -1077,10 +1082,6 @@ class TestEcoNeedsNvidia(Base):
         self.assertTrue(st["has_mux"])
         self.assertEqual(st["mode"], gpu.STANDARD)
         self.assertEqual(gpu.eco_refusal(st), gpu.NEEDS_NVIDIA)
-        helper = TMP + "/boreas-gpu-engine"
-        put(helper, "")
-        with patch.object(gpu.gpu_engine, "helper_path", return_value=helper):
-            self.assertFalse(gpu.state()["ebpf_available"])  # the eBPF helper is NVIDIA only too
 
     def test_radeon_refuses_eco_and_optimized_requests(self):
         self.radeon()
@@ -1305,17 +1306,6 @@ class TestEcoNeedsNvidia(Base):
         put(R + self.RADEON + "/class", "0x030000")
         self.assertFalse(gpu.state()["has_eco"])  # and Eco is no longer offered
 
-    def test_radeon_refuses_the_ebpf_engine(self):
-        self.radeon()
-        self.addCleanup(gpu.gpu_engine.set_config_backend, None)
-        d = daemon.Daemon(config.Config())
-        with patch.dict(os.environ), patch.object(gpu.gpu_engine, "get") as engine:
-            os.environ.pop("BOREAS_GPU_BACKEND", None)
-            with self.assertRaisesRegex(ValueError, "NVIDIA"):
-                d.handle({"cmd": "set_gpu_backend", "backend": "ebpf"})
-        engine.assert_not_called()  # the helper is not even started
-        self.assertEqual(d.cfg["gpu_backend"], "firmware")
-        self.assertFalse(gpu.gpu_engine.selected())
 
     # ---- NVIDIA dGPU (G713PV): unchanged ----
 
@@ -1331,10 +1321,6 @@ class TestEcoNeedsNvidia(Base):
         self.assertEqual(st["mode"], gpu.ECO)
         self.assertTrue(st["has_eco"])
         self.assertIsNone(gpu.eco_refusal(st))
-        helper = TMP + "/boreas-gpu-engine"
-        put(helper, "")
-        with patch.object(gpu.gpu_engine, "helper_path", return_value=helper):
-            self.assertTrue(gpu.state()["ebpf_available"])
         self.calls()
         d = daemon.Daemon(config.Config())
         self.assertEqual(d.cfg["gpu_target"], gpu.ECO)  # first start adopts Eco as before
@@ -1463,11 +1449,11 @@ class TestEcoNeedsNvidia(Base):
         eco.assert_not_called()
         mux.assert_not_called()
 
-    def test_ebpf_eco_keeps_eco_while_the_device_is_hidden(self):
-        # in the eBPF engine's Eco the NVIDIA sysfs files are blocked for us: nothing to read
+    def test_cardwire_eco_keeps_eco_while_the_device_is_hidden(self):
+        # in cardwire's Eco the NVIDIA sysfs files are blocked for us: nothing to read
         shutil.rmtree(R + DGPU)
         self.addCleanup(gpu.gpu_engine.set_config_backend, None)
-        gpu.gpu_engine.set_config_backend("ebpf")
+        gpu.gpu_engine.set_config_backend("cardwire")
         engine = Mock()
         engine.request.return_value = {"policy": "eco", "runtime_status": "suspended", "power_state": "D3cold"}
         with patch.dict(os.environ), patch.object(gpu.gpu_engine, "get", return_value=engine):
@@ -1480,27 +1466,17 @@ class TestEcoNeedsNvidia(Base):
 
 class TestAmdOffload(Base):
     """A Radeon offload dGPU on amdgpu (Strix G15 Advantage Edition: Ryzen iGPU + RX 6800M, both
-    0x1002). Firmware Eco stays refused; the eBPF backend is offered only when the installed
-    helper advertises the "amd" capability."""
+    0x1002). Firmware Eco stays refused; cardwire handles its own policy."""
 
     RADEON = "/sys/bus/pci/devices/0000:03:00.0"
-    NEW_HELPER = frozenset({"status", "eco", "standard", "amd"})
-    OLD_HELPER = frozenset({"status", "eco", "standard"})
 
     def setUp(self):
         super().setUp()
-        gpu.gpu_engine._capability_cache.clear()
-        self.addCleanup(gpu.gpu_engine._capability_cache.clear)
         self.addCleanup(gpu.gpu_engine.set_config_backend, None)
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("BOREAS_GPU_BACKEND", None)
-        self.helper = TMP + "/boreas-gpu-engine-amd"
-        put(self.helper, "")
-        path = patch.object(gpu.gpu_engine, "helper_path", return_value=self.helper)
-        path.start()
-        self.addCleanup(path.stop)
         # the fake root has no /dev/dri node: the iGPU's FUSION answer is patched in
         gpu._amd_integrated_cache.clear()
         self.addCleanup(gpu._amd_integrated_cache.clear)
@@ -1527,10 +1503,6 @@ class TestAmdOffload(Base):
         os.makedirs(R + IGPU + "/drm/renderD129", exist_ok=True)
         self.display(self.RADEON, "0x1002", dgpu_boot_vga, dgpu_driver)
         os.makedirs(R + self.RADEON + "/drm/renderD128", exist_ok=True)
-
-    def probe(self, caps=None, error=None):
-        return patch.object(gpu.gpu_engine, "_protocol_info",
-                            side_effect=error, return_value=(self.helper, caps))
 
     def test_amd_offload_present_on_the_amd_layout(self):
         self.amd_layout()
@@ -1670,109 +1642,28 @@ class TestAmdOffload(Base):
         put(R + egpu + "/removable", "removable")
         self.assertTrue(gpu.amd_offload_present())
 
-    def test_state_offers_ebpf_only_with_the_amd_capability(self):
+    def test_firmware_radeon_offload_needs_cardwire(self):
         self.amd_layout()
-        with self.probe(self.NEW_HELPER):
-            st = gpu.state()
-        self.assertTrue(st["ebpf_available"])
-        self.assertFalse(st["has_eco"])  # firmware Eco keeps its meaning
+        st = gpu.state()
+        self.assertNotIn("ebpf_available", st)
+        self.assertFalse(st["has_eco"])
         self.assertEqual(st["backend"], "firmware")
-        self.assertEqual(gpu.eco_refusal(st), gpu.NEEDS_EBPF)
+        self.assertEqual(gpu.eco_refusal(st), gpu.NEEDS_CARDWIRE)
 
-    def test_ebpf_backend_offers_eco_without_dgpu_disable(self):
-        # the eBPF Eco never writes dgpu_disable, so a laptop without that attribute still gets
-        # the Eco and Optimized buttons once the backend is on; on firmware it does not
+    def test_cardwire_backend_offers_eco_without_dgpu_disable(self):
+        # cardwire Eco never writes dgpu_disable, so the attribute is not required.
         self.amd_layout()
         shutil.rmtree(f"{ARM}/dgpu_disable")
         self.assertIsNone(hw.get_attr("dgpu_disable"))
-        with self.probe(self.NEW_HELPER):
-            self.assertFalse(gpu.state()["has_eco"])
-        gpu.gpu_engine.set_config_backend("ebpf")
+        self.assertFalse(gpu.state()["has_eco"])
+        gpu.gpu_engine.set_config_backend("cardwire")
         engine = Mock()
         engine.request.return_value = {"policy": "standard", "runtime_status": "active", "power_state": "D0"}
-        with self.probe(self.NEW_HELPER), patch.object(gpu.gpu_engine, "get", return_value=engine):
+        with patch.object(gpu.gpu_engine, "get", return_value=engine):
             st = gpu.state()
-        self.assertEqual(st["backend"], "ebpf")
+        self.assertEqual(st["backend"], "cardwire")
         self.assertTrue(st["has_eco"])
         self.assertIsNone(gpu.eco_refusal(st))
-
-    def test_state_does_not_offer_ebpf_with_an_old_helper(self):
-        self.amd_layout()
-        with self.probe(self.OLD_HELPER):
-            st = gpu.state()
-        self.assertFalse(st["ebpf_available"])
-        self.assertFalse(st["has_eco"])
-        self.assertEqual(gpu.eco_refusal(st), gpu.NEEDS_NVIDIA)
-
-    def test_state_does_not_offer_ebpf_without_the_helper_file(self):
-        self.amd_layout()
-        os.remove(self.helper)
-        with self.probe(self.NEW_HELPER) as probe:
-            self.assertFalse(gpu.state()["ebpf_available"])
-        probe.assert_not_called()
-
-    def test_failed_probe_means_not_available_not_an_exception(self):
-        self.amd_layout()
-        for error in (OSError("Incompatible GPU engine"), gpu.gpu_engine.subprocess.TimeoutExpired("x", 5)):
-            with self.subTest(error=error):
-                gpu.gpu_engine._capability_cache.clear()
-                with self.probe(error=error):
-                    st = gpu.state()
-                self.assertFalse(st["ebpf_available"])
-                self.assertEqual(gpu.eco_refusal(st), gpu.NEEDS_NVIDIA)
-
-    def test_capability_probe_is_cached_per_helper_file(self):
-        self.amd_layout()
-        with self.probe(self.NEW_HELPER) as probe:
-            for _ in range(3):
-                self.assertTrue(gpu.state()["ebpf_available"])
-            self.assertEqual(probe.call_count, 1)
-            put(self.helper, "a new build")  # size and mtime change: probed again
-            self.assertTrue(gpu.state()["ebpf_available"])
-            self.assertEqual(probe.call_count, 2)
-
-    def test_capability_cache_sees_a_chmod_and_a_replaced_file(self):
-        self.amd_layout()
-        with self.probe(self.NEW_HELPER) as probe:
-            self.assertTrue(gpu.state()["ebpf_available"])
-            self.assertTrue(gpu.state()["ebpf_available"])
-            self.assertEqual(probe.call_count, 1)
-            before = os.stat(self.helper)
-            deadline = time.monotonic() + 2
-            while True:  # the ctime clock is coarse: chmod until the ctime has really moved
-                os.chmod(self.helper, 0o700)
-                os.utime(self.helper, ns=(before.st_atime_ns, before.st_mtime_ns))
-                info = os.stat(self.helper)
-                if info.st_ctime_ns != before.st_ctime_ns or time.monotonic() > deadline:
-                    break
-            self.assertNotEqual(info.st_ctime_ns, before.st_ctime_ns)
-            self.assertEqual((info.st_mtime_ns, info.st_size, info.st_ino),
-                             (before.st_mtime_ns, before.st_size, before.st_ino))  # only ctime differs
-            self.assertTrue(gpu.state()["ebpf_available"])
-            self.assertEqual(probe.call_count, 2)
-            replacement = self.helper + ".new"
-            put(replacement, "")  # same size, a new inode
-            os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
-            os.replace(replacement, self.helper)
-            self.assertTrue(gpu.state()["ebpf_available"])
-            self.assertEqual(probe.call_count, 3)
-
-    def test_failed_probe_is_retried_only_after_a_while(self):
-        self.amd_layout()
-        with self.probe(error=OSError("timed out")) as probe:
-            gpu.state()
-            gpu.state()
-            self.assertEqual(probe.call_count, 1)
-            with patch.object(gpu.gpu_engine, "CAPABILITY_RETRY", 0):
-                gpu.state()
-            self.assertEqual(probe.call_count, 2)
-
-    def test_nvidia_machine_never_probes_the_helper(self):
-        with self.probe(self.NEW_HELPER) as probe:
-            st = gpu.state()
-        self.assertTrue(st["ebpf_available"])  # unchanged: NVIDIA needs no capability
-        self.assertTrue(st["has_eco"])
-        probe.assert_not_called()
 
     def test_firmware_eco_still_refused_on_the_amd_layout(self):
         self.amd_layout()
@@ -1780,55 +1671,29 @@ class TestAmdOffload(Base):
         run = patch.object(gpu, "_run", side_effect=lambda *cmd: (calls.append(cmd), cmd[0] not in ("modprobe", "modinfo"))[1])
         run.start()
         self.addCleanup(run.stop)
-        for caps, reason in ((self.OLD_HELPER, gpu.NEEDS_NVIDIA), (self.NEW_HELPER, gpu.NEEDS_EBPF)):
-            with self.subTest(caps=sorted(caps)):
-                gpu.gpu_engine._capability_cache.clear()
-                d = daemon.Daemon(config.Config())
-                with self.probe(caps):
-                    for target in (gpu.ECO, gpu.OPTIMIZED):
-                        with self.assertRaisesRegex(ValueError, reason):
-                            d.handle({"cmd": "set_gpu", "target": target})
-                    with self.assertRaisesRegex(ValueError, gpu.NEEDS_NVIDIA):
-                        gpu.set_eco(True)  # the firmware path itself, whoever calls it
-                self.assertEqual(d.cfg["gpu_target"], gpu.STANDARD)
+        d = daemon.Daemon(config.Config())
+        for target in (gpu.ECO, gpu.OPTIMIZED):
+            with self.assertRaisesRegex(ValueError, gpu.NEEDS_CARDWIRE):
+                d.handle({"cmd": "set_gpu", "target": target})
+        with self.assertRaisesRegex(ValueError, gpu.NEEDS_NVIDIA):
+            gpu.set_eco(True)
+        self.assertEqual(d.cfg["gpu_target"], gpu.STANDARD)
         self.assertEqual(get(f"{ARM}/dgpu_disable/current_value"), "0")
         self.assertEqual(calls, [])
 
-    def test_ebpf_backend_selectable_only_with_the_amd_capability(self):
-        self.amd_layout()
-        engine = Mock()
-        engine.request.return_value = {"policy": "standard", "runtime_status": "suspended",
-                                       "device": {"vendor": "amd", "minor": None}}
-        d = daemon.Daemon(config.Config())
-        with self.probe(self.OLD_HELPER), patch.object(gpu.gpu_engine, "get", return_value=engine):
-            with self.assertRaisesRegex(ValueError, "NVIDIA"):
-                d.handle({"cmd": "set_gpu_backend", "backend": "ebpf"})
-        engine.request.assert_not_called()
-        self.assertFalse(gpu.gpu_engine.selected())
-        gpu.gpu_engine._capability_cache.clear()
-        with self.probe(self.NEW_HELPER), patch.object(gpu.gpu_engine, "get", return_value=engine), \
-                patch.object(gpu.gpu_engine, "reset"):
-            self.assertEqual(d.handle({"cmd": "set_gpu_backend", "backend": "ebpf"}), {"backend": "ebpf"})
-            self.assertTrue(gpu.gpu_engine.selected())
-            st = gpu.state()
-        self.assertEqual(st["backend"], "ebpf")
-        self.assertIsNone(gpu.eco_refusal(st))
-        self.assertTrue(st["ebpf_available"])
-
-    def test_ebpf_eco_in_ultimate_never_reaches_the_helper(self):
+    def test_cardwire_eco_in_ultimate_never_reaches_the_client(self):
         for layout in ("amd", "nvidia"):
             with self.subTest(layout=layout):
                 build_tree()
-                put(self.helper, "")
                 if layout == "amd":
                     self.amd_layout()
                 put(f"{ARM}/gpu_mux_mode/current_value", 0)
                 engine = Mock()
                 d = daemon.Daemon(config.Config())
-                gpu.gpu_engine.set_config_backend("ebpf")  # as a saved eBPF choice does at start
-                with self.probe(self.NEW_HELPER), patch.object(gpu.gpu_engine, "get", return_value=engine), \
+                gpu.gpu_engine.set_config_backend("cardwire")  # select cardwire after creating the daemon
+                with patch.object(gpu.gpu_engine, "get", return_value=engine), \
                         patch.object(gpu, "set_mux") as mux:
-                    for target in (gpu.ECO, gpu.OPTIMIZED):
+                    for target in (gpu.ECO,):
                         d.handle({"cmd": "set_gpu", "target": target})
                         d.apply_gpu_target(target)
                 engine.request.assert_not_called()
@@ -1839,7 +1704,7 @@ class TestAmdOffload(Base):
     def test_gpu_temperature_never_runs_nvidia_smi_for_a_radeon(self):
         self.amd_layout()
         d = daemon.Daemon(config.Config())
-        gpu.gpu_engine.set_config_backend("ebpf")
+        gpu.gpu_engine.set_config_backend("cardwire")
         state = {"engine": {"policy": "standard", "runtime_status": "active",
                             "device": {"vendor": "amd", "minor": None}}}
         with patch.object(daemon.subprocess, "run") as run:
@@ -2244,7 +2109,6 @@ class TestThermalDaemon(Base):
         self.assertEqual(d.status()["temp_peak"]["max"], 89)
 
 
-
 class TestAura(Base):
     def test_message(self):
         m = aura.message("static", (255, 0, 0), speed="normal")
@@ -2267,6 +2131,103 @@ class TestAura(Base):
 
 
 class TestConfig(Base):
+    MIGRATION_NOTICE = "The built-in eBPF GPU engine was removed. eBPF GPU switching now uses cardwire: install cardwire and pick it as the GPU backend."
+
+    def test_retired_backend_migrates_before_routing_and_is_saved_once(self):
+        for installed in (False, True):
+            for target in (gpu.ECO, gpu.OPTIMIZED, gpu.STANDARD, gpu.ULTIMATE, None):
+                with self.subTest(installed=installed, target=target):
+                    c = config.Config()
+                    c["gpu_backend"], c["gpu_target"] = "ebpf", target
+                    c.save()
+                    loaded = config.Config()
+                    self.assertEqual(loaded["gpu_backend"], "ebpf")
+                    self.assertEqual(loaded["gpu_target"], target)
+                    expected_backend = "cardwire" if installed else "firmware"
+                    expected_target = gpu.STANDARD if not installed and target in (gpu.ECO, gpu.OPTIMIZED) else target
+                    real_set_backend = gpu.gpu_engine.set_config_backend
+                    def set_backend(backend):
+                        saved = config.Config()
+                        self.assertEqual((saved["gpu_backend"], saved["gpu_target"]),
+                                         (expected_backend, expected_target))
+                        real_set_backend(backend)
+                    with patch.object(gpu.gpu_cardwire, "installed", return_value=installed), \
+                            patch.object(gpu.gpu_engine, "set_config_backend", side_effect=set_backend) as route, \
+                            patch.object(loaded, "save", wraps=loaded.save) as save:
+                        d = daemon.Daemon(loaded)
+                    route.assert_called_once_with(expected_backend)
+                    save.assert_called_once_with()
+                    self.assertEqual((d.cfg["gpu_backend"], d.cfg["gpu_target"]),
+                                     (expected_backend, expected_target))
+                    self.assertEqual(gpu.gpu_engine.backend(), expected_backend)
+                    self.assertEqual(d.shown_notice(), self.MIGRATION_NOTICE)
+                    with patch.object(gpu.gpu_cardwire, "installed", return_value=installed), \
+                            patch.object(config.Config, "save") as save:
+                        restarted = daemon.Daemon(config.Config())
+                    save.assert_not_called()
+                    self.assertEqual(restarted.shown_notice(), "")
+
+    def test_retired_backend_optimized_migration_uses_existing_cardwire_fallback(self):
+        c = config.Config()
+        c["gpu_backend"], c["gpu_target"] = "ebpf", gpu.OPTIMIZED
+        c.save()
+        with patch.object(gpu.gpu_cardwire, "installed", return_value=True):
+            d = daemon.Daemon(config.Config())
+        self.assertEqual(d.shown_notice(), self.MIGRATION_NOTICE)
+        state = {"mode": gpu.STANDARD, "mux": 1, "has_mux": True, "pending_reboot": False}
+        with patch.object(gpu, "state", return_value=state), patch.object(gpu, "set_eco") as eco:
+            d.reapply(at_boot=True)  # the real boot path: its GPU notice must not hide the migration
+        self.assertEqual(d.cfg["gpu_target"], gpu.STANDARD)
+        self.assertEqual(config.Config()["gpu_target"], gpu.STANDARD)
+        self.assertEqual(config.Config()["gpu_backend"], "cardwire")
+        fallback = "Optimized is not available with the cardwire backend. The GPU mode was set to Standard."
+        self.assertEqual(d.notice, fallback)
+        self.assertEqual(d.shown_notice(), self.MIGRATION_NOTICE + " " + fallback)
+        eco.assert_called_once_with(False)
+        old = i18n.current
+        try:
+            i18n.current = "tr"
+            translated = i18n.tr_msg(d.shown_notice())
+            self.assertEqual(translated, i18n.tr_msg(self.MIGRATION_NOTICE) + " " + i18n.tr_msg(fallback))
+            self.assertTrue(translated.startswith(i18n.MESSAGES[self.MIGRATION_NOTICE]["tr"]))
+            self.assertNotIn("Optimized is not available", translated)
+        finally:
+            i18n.current = old
+
+    def test_migration_notice_outlives_self_clearing_notices_until_dismissed(self):
+        c = config.Config()
+        c["gpu_backend"], c["gpu_target"] = "ebpf", gpu.ECO
+        c.save()
+        with patch.object(gpu.gpu_cardwire, "installed", return_value=True):
+            d = daemon.Daemon(config.Config())
+        failed = "cardwire D-Bus request failed: not ready"
+        with patch.object(d, "apply_gpu_target", side_effect=lambda t: d.set_notice(failed)):
+            d.reapply(at_boot=True)
+        self.assertEqual(d.shown_notice(), self.MIGRATION_NOTICE + " " + failed)
+        self.assertEqual(d.status()["notice"], self.MIGRATION_NOTICE + " " + failed)
+        d.notice = ""  # what a successful retry or a self-clearing notice does
+        self.assertEqual(d.status()["notice"], self.MIGRATION_NOTICE)
+        d.set_notice("cardwire D-Bus request failed: another")  # a later error does not replace it
+        self.assertTrue(d.shown_notice().startswith(self.MIGRATION_NOTICE + " "))
+        self.assertEqual(d.handle({"cmd": "clear_notice"}), {})
+        self.assertEqual(d.status()["notice"], "")
+        with patch.object(d, "apply_gpu_target", side_effect=lambda t: d.set_notice("later")):
+            d.reapply(at_boot=True)
+        self.assertEqual(d.status()["notice"], "later")  # gone for good once dismissed
+
+    def test_retired_environment_alias_logs_once_at_daemon_start(self):
+        c = config.Config()
+        c["gpu_backend"], c["gpu_target"] = "firmware", gpu.SMART
+        c.save()
+        with patch.dict(os.environ, BOREAS_GPU_BACKEND="ebpf"), patch.object(daemon, "log") as log:
+            loaded = config.Config()
+            self.assertEqual(loaded["gpu_target"], gpu.SMART)
+            d = daemon.Daemon(loaded)
+            self.assertEqual(gpu.gpu_engine.backend(), "cardwire")
+            self.assertTrue(gpu.gpu_engine.selected())
+            self.assertEqual(d.cfg["gpu_backend"], "firmware")
+        log.assert_called_once_with("BOREAS_GPU_BACKEND=ebpf is retired; using cardwire")
+
     def test_optimized_target_survives_loading_on_every_backend(self):
         # cardwire has no Optimized, but the loader keeps it: the daemon converts it to
         # Standard with a notice when it applies the saved mode.
@@ -2308,7 +2269,7 @@ class TestConfig(Base):
         for override, backend, expected in (("cardwire", "firmware", gpu.SMART),
                                            ("cardwire", "ebpf", gpu.SMART),
                                            ("firmware", "cardwire", None),
-                                           ("ebpf", "cardwire", None),
+                                           ("ebpf", "cardwire", gpu.SMART),
                                            ("invalid", "cardwire", None),
                                            ("", "cardwire", None),
                                            (None, "firmware", None),
@@ -2980,7 +2941,7 @@ class TestSocket(Base):
                 with self.assertRaisesRegex(client.DaemonError, "GPU backend must be"):
                     client.call("set_gpu_backend", backend="nope")
                 self.assertEqual([c.args[0] for c in log.call_args_list],
-                                 ["refused set_gpu_backend: GPU backend must be 'firmware', 'ebpf' or 'cardwire'"])
+                                 ["refused set_gpu_backend: GPU backend must be 'firmware' or 'cardwire'"])
                 log.reset_mock()
                 with patch.object(d, "handle", side_effect=OSError("disk fault")):
                     with self.assertRaisesRegex(client.DaemonError, "disk fault"):
@@ -3066,16 +3027,17 @@ class TestSelfUpdate(unittest.TestCase):
             return R(payload)
         return patch.object(update.urllib.request, "urlopen", urlopen)
 
-    def test_latest_is_a_published_release_with_the_helper(self):
+    def test_latest_is_a_published_release_without_helper_assets(self):
         from boreas import update
-        assets = [{"name": "boreas-gpu-engine"}, {"name": "boreas-gpu-engine.sha256"}]
-        ok = {"tag_name": "v9.0.0", "draft": False, "prerelease": False, "assets": assets}
+        ok = {"tag_name": "v9.0.0", "draft": False, "prerelease": False}
         with self._serve(json.dumps(ok).encode()):
             self.assertEqual(update.fetch_latest(), "9.0.0")
         self.assertEqual(self.requested, ["https://api.github.com/repos/Yusuf-Yonturk/boreas/releases/latest"])
-        # not installable yet, or not a release at all: nothing is offered
-        for bad in ({**ok, "assets": assets[:1]}, {**ok, "assets": []}, {**ok, "assets": None}, {**ok, "draft": True},
-                    {**ok, "prerelease": True}, {**ok, "tag_name": "nightly"}, {**ok, "tag_name": "v9/../x"},
+        for assets in ([], None, [{"name": "unrelated"}]):
+            with self.subTest(assets=assets):
+                self.assertEqual(update.parse_release(json.dumps({**ok, "assets": assets})), "9.0.0")
+        for bad in ({**ok, "draft": True}, {**ok, "prerelease": True},
+                    {**ok, "tag_name": "nightly"}, {**ok, "tag_name": "v9/../x"},
                     {**ok, "tag_name": None}, {"message": "API rate limit exceeded"}, [], "<html>"):
             with self.subTest(bad=bad):
                 text = bad if isinstance(bad, str) else json.dumps(bad)
@@ -3484,7 +3446,7 @@ class TestRobustness(Base):
                            nv={"nv_temp_target": 80}, cpu_temp=85, cpu_temp_floor_w=45)
         c["mode_ac"] = new
         c["aura"] = {"mode": "breathe", "color": [255, 0, 10], "color2": None, "speed": "fast"}
-        c["gpu_target"], c["gpu_backend"], c["charge_limit"] = gpu.OPTIMIZED, "ebpf", 60
+        c["gpu_target"], c["gpu_backend"], c["charge_limit"] = gpu.OPTIMIZED, "cardwire", 60
         c.save()
         c2 = config.Config()
         self.assertEqual(c2.data, c.data)

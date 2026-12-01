@@ -46,6 +46,17 @@ log says which one is in use and why (`cpu target: SMU ceiling unavailable (...)
 
 ## Supported CPU families
 
+In plain names, Boreas recognises these families by itself:
+
+- Ryzen 2000-5000 mobile and G-series APUs
+- Ryzen 6000-8000 mobile
+- the 7045HX and 9000HX series
+- Ryzen AI 300 and AI Max
+
+Desktop Ryzen 3000 and 5000 without graphics are not supported. The module refuses to
+load on any other CPU, and on a BIOS that does not offer the lock (`\_SB.AM00`), except on
+Renoir / Lucienne / Cezanne (see below).
+
 Detection uses `cpu family` and `model` from `/proc/cpuinfo` (in the module: `boot_cpu_data`),
 exact pairs only. The values were taken from four sources and cross-checked: G-Helper
 (`app/Pawn/RyzenSmu.cs`), PawnIO.Modules (`RyzenSMU.p`), RyzenAdj (`lib/cpuid.c`, `lib/api.c`,
@@ -266,7 +277,9 @@ MP1 command, response and first argument addresses (`0x03B10528`, `0x03B10564`, 
 `BankField`s over the ECAM page `AGRB`, and **no method in that table acquires any mutex**. `NAPM` is in
 the DSDT and guards one write through the `0xB8/0xBC` window to an IOHC register, not the mailbox.
 On this BIOS there is no lock to share, so for the Renoir / Lucienne / Cezanne group the module loads
-without `\_SB.AM00` and uses its local lock only, as RyzenAdj and ryzen_smu do. The remaining risk is
+without `\_SB.AM00` and uses its local lock only, as RyzenAdj and ryzen_smu do. On 2026-12-01 the
+module ran on that laptop (BIOS FA506QM.316, SMU 64.44.0, kernel 7.3.6, built with akmods): with an
+85 °C target, Tctl stayed at 85.0 °C for 90 s of full load, 0 of 173 samples above 86 °C. The remaining risk is
 the one the lock removes elsewhere: a BIOS mailbox message at the same moment as Boreas's. Boreas
 writes only when a mode or its target changes. The other families without `AM00` (Picasso, Rembrandt)
 still do not get the module, because their mailbox access has not been decoded.

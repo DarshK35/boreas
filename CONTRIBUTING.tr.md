@@ -12,6 +12,7 @@ Bir [issue](../../issues/new/choose) aç ve şunları ekle:
 - laptop modeli (örn. `ROG Strix G713PV`), dağıtım ve çekirdek sürümü (`uname -r`)
 - `boreasctl status` çıktısı
 - servis kayıtları: `journalctl -u boreasd -b --no-pager | tail -n 100`
+- cardwire sorunları için sürümü ve kayıtları: `journalctl -u cardwired -b --no-pager | tail -n 100`
 
 Boreas fan eğrilerini, CPU ve GPU güç limitlerini, CPU sıcaklık limitini ve GPU modunu doğrudan
 donanıma yazar. Modelin henüz denenmediyse riskli bir şeyi değiştirmeden önce bunu issue'da belirt.
@@ -38,6 +39,10 @@ python3 -m boreas.gui.app               # arayüzü kaynaktan çalıştır (serv
 Gereksinimler: Python 3.11+ ve PySide6. Servis (`boreas/daemon.py`) yalnızca standart kütüphaneyi
 kullanır; lütfen böyle kalsın.
 
+GPU arka uçları firmware (varsayılan) ve cardwire'dır. eBPF GPU geçişi, sistem D-Bus'ı üzerinden resmî
+`cardwired` servisini kullanır. cardwire'ı ayrıca kur; kurulum ve donanım testlerinin sınırları için
+[GPU arka uçlarına](docs/gpu-engine.md) bak.
+
 ## Kod kuralları
 
 - Donanım erişimi `boreas/hw.py` ve diğer arka uç modüllerinden yapılır, asla arayüzden değil.
@@ -61,6 +66,20 @@ Tüm çeviriler [`boreas/translations.py`](boreas/translations.py) içindedir. H
 - `{name}` gibi yer tutucuları olduğu gibi bırak.
 
 Bir metin herhangi bir dilde eksikse ya da yer tutucu bozulmuşsa `tests/test_i18n.py` başarısız olur.
+
+## Sürüm yayımlamak
+
+1. `boreas/__init__.py` içindeki `__version__` değerini yükselt.
+2. [CHANGELOG.md](CHANGELOG.md) dosyasına o sürüm için bir bölüm ekle ve `main`'e birleştir.
+3. `v<sürüm>` etiketini gönder.
+4. Hemen ardından sürümü kendi hesabınla taslak olarak oluştur:
+   `gh release create v<sürüm> --verify-tag --draft --title "Boreas <sürüm>"`.
+
+Sürüm işi çalıştığında hiç sürüm yoksa CI taslağı kendisi oluşturur.
+CI notları CHANGELOG.md'den doldurur ve sürümü yayımlar.
+Eski güncelleyiciler için uyumluluk eklerini korur.
+Etiket `__version__` ile uyuşmazsa ya da CHANGELOG.md'de o sürümün bölümü yoksa iş başarısız olur.
+Sürümler yayımlandıktan sonra değiştirilemez. Kurulu kopyalar güncelleme notunu bir gün içinde gösterir.
 
 ## Lisans
 

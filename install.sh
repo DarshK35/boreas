@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install: sudo ./install.sh      For packaging: DESTDIR=... ./install.sh --files-only
-# A package also sets BOREAS_GPU_ENGINE=none (no download while building) and BOREAS_PACKAGED=<name>
-# (the in-app update is switched off: the package manager updates Boreas).
+# A package also sets BOREAS_PACKAGED=<name> to switch the in-app update off:
+# the package manager updates Boreas.
 set -e
 # sudo can keep a private user umask (077): every file installed here must stay world-readable
 umask 022
@@ -27,64 +27,6 @@ fi
 if [ -n "$D" ] && [ "$1" != "--files-only" ]; then
     echo "DESTDIR is for packaging and needs --files-only: DESTDIR=... ./install.sh --files-only" >&2
     exit 1
-fi
-
-# The Rust GPU helper is built by CI and attached to the GitHub Release of each version;
-# the checkout does not carry it. It is resolved and verified before anything is written:
-#   1. BOREAS_GPU_ENGINE=/path/to/boreas-gpu-engine (offline installs, developer builds)
-#   2. data/bin/boreas-gpu-engine next to this script (release tarball or a copied build)
-#   3. download for the version in boreas/__init__.py and check its sha256
-# Installing the helper never selects the eBPF backend.
-fetch() {
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 -o "$2" "$1"
-    else
-        python3 -I -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$1" "$2"
-    fi
-}
-helper_tmp=""
-if [ "${BOREAS_GPU_ENGINE:-}" = none ]; then
-    helper_src=""  # asked for explicitly: no helper, and no download either
-elif [ -n "${BOREAS_GPU_ENGINE:-}" ]; then
-    helper_src="$BOREAS_GPU_ENGINE"
-    if [ ! -f "$helper_src" ]; then
-        echo "BOREAS_GPU_ENGINE does not point to a file: $helper_src" >&2
-        exit 1
-    fi
-elif [ -f "$SRC/data/bin/boreas-gpu-engine" ]; then
-    helper_src="$SRC/data/bin/boreas-gpu-engine"
-else
-    version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$SRC/boreas/__init__.py")
-    base="${BOREAS_GPU_ENGINE_URL:-https://github.com/Yusuf-Yonturk/boreas/releases/download/v$version}"
-    # The checksum comes from the same place as the helper: it catches a broken download, not a
-    # replaced one. The transport is what vouches for the source, so plain http is refused.
-    case "$base" in
-        https://*|file://*) ;;
-        *) echo "BOREAS_GPU_ENGINE_URL must be an https:// (or file://) address: $base" >&2; exit 1 ;;
-    esac
-    helper_tmp=$(mktemp -d)
-    trap 'rm -rf "$helper_tmp"' EXIT
-    trap 'exit 130' HUP INT TERM  # stop here; the EXIT trap cleans up
-    helper_src="$helper_tmp/boreas-gpu-engine"
-    echo "Downloading the GPU helper for Boreas $version from $base"
-    if ! fetch "$base/boreas-gpu-engine" "$helper_src" || ! fetch "$base/boreas-gpu-engine.sha256" "$helper_src.sha256"; then
-        # The helper is optional: without it only the eBPF GPU backend is missing. A helper
-        # that is already installed is left as it is.
-        echo "Warning: could not download the GPU helper from $base" >&2
-        echo "         Boreas is installed without it; the eBPF GPU backend stays unavailable (or keeps the" >&2
-        echo "         helper already installed). Run install.sh again when the network is back, or use" >&2
-        echo "         BOREAS_GPU_ENGINE=/path/to/boreas-gpu-engine." >&2
-        helper_src=""
-    else
-        expected=$(cut -d' ' -f1 "$helper_src.sha256")
-        actual=$(sha256sum "$helper_src" | cut -d' ' -f1)
-        if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
-            # a helper that arrived but does not match is never skipped over
-            echo "GPU helper checksum mismatch: expected $expected, got $actual" >&2
-            echo "Nothing was installed. Retry, or install offline with BOREAS_GPU_ENGINE=/path/to/boreas-gpu-engine" >&2
-            exit 1
-        fi
-    fi
 fi
 
 # The version being replaced, read before its files go (empty on a fresh install): boreas-setup
@@ -120,32 +62,22 @@ for s in 16 22 24; do
     install -Dm644 "$SRC/data/boreas-small.svg" "$D/usr/share/icons/hicolor/${s}x${s}/apps/boreas.svg"
 done
 
-# Install the verified helper, preserving locally modified managed copies.
-if [ -n "$helper_src" ]; then
-    helper_dest="$D/usr/lib/boreas/boreas-gpu-engine"
-    helper_stamp="$helper_dest.sha256"
-    local_helper="$D/etc/boreas/boreas-gpu-engine"
-    if [ -f "$helper_dest" ] && ! cmp -s "$helper_src" "$helper_dest"; then
-        existing_hash=$(sha256sum "$helper_dest" | cut -d' ' -f1)
-        recorded_hash=$(cat "$helper_stamp" 2>/dev/null || true)
-        if [ "$existing_hash" != "$recorded_hash" ]; then
-            # A checksum identifies edits to managed files on subsequent upgrades.
-            # Legacy files without a checksum are preserved but not auto-activated:
-            # they may be stock helpers predating protocol negotiation.
-            if [ -n "$recorded_hash" ] && [ ! -e "$local_helper" ] && [ ! -L "$local_helper" ]; then
-                preserve="$local_helper"
-            else
-                preserve="$D/etc/boreas/preserved-gpu-engines/$existing_hash"
-            fi
-            install -Dm755 "$helper_dest" "$preserve"
-            echo "Preserved existing GPU engine: $preserve"
-        fi
-    fi
-    install -m755 "$helper_src" "$helper_dest"
-    sha256sum "$helper_dest" | cut -d' ' -f1 > "$helper_stamp"
-fi
 install -Dm644 "$SRC/THIRD_PARTY_NOTICES.md" "$D/usr/share/doc/boreas/THIRD_PARTY_NOTICES.md"
-install -Dm644 "$SRC/gpu-engine/vendor/LICENSE.cardwire" "$D/usr/share/doc/boreas/LICENSE.cardwire"
+
+# Files left by the retired built-in GPU helper go on a live install, also the reviewed one
+# (tools/install-reviewed.sh runs --files-only without DESTDIR, and DESTDIR=/ is this machine too);
+# never in a package stage.
+if [ -z "$(printf %s "$D" | tr -d /)" ]; then
+    rm -f /usr/lib/boreas/boreas-gpu-engine /usr/lib/boreas/boreas-gpu-engine.sha256 \
+          /usr/share/doc/boreas/LICENSE.cardwire
+    if [ -e /etc/boreas/boreas-gpu-engine ] || [ -L /etc/boreas/boreas-gpu-engine ]; then
+        echo "/etc/boreas/boreas-gpu-engine is no longer used; the file was kept."
+    fi
+    # Copies of a changed helper that an older installer kept aside for the admin
+    if [ -d /etc/boreas/preserved-gpu-engines ]; then
+        echo "/etc/boreas/preserved-gpu-engines is no longer used; the folder was kept."
+    fi
+fi
 
 [ "$1" = "--files-only" ] && exit 0
 

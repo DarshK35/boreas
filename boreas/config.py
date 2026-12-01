@@ -115,10 +115,13 @@ def sanitize_settings(data: dict) -> None:
     for key in ("mode", "mode_ac", "mode_battery"):
         if not _int(data[key]) or str(data[key]) not in data["modes"]:
             data[key] = DEFAULT[key]
+    # Preserve the retired stored backend until the daemon migrates and saves it.
     if data["gpu_backend"] not in ("firmware", "ebpf", "cardwire"):
         data["gpu_backend"] = "firmware"
     # Match gpu_engine.backend() without importing the engine into config.
     backend = os.environ.get("BOREAS_GPU_BACKEND", data["gpu_backend"])
+    if os.environ.get("BOREAS_GPU_BACKEND") == "ebpf":
+        backend = "cardwire"
     if (data["gpu_target"] not in ("eco", "standard", "optimized", "ultimate", "smart")
             or (data["gpu_target"] == "smart" and backend != "cardwire")):
         data["gpu_target"] = None

@@ -1,9 +1,8 @@
 """Updates: checks the latest release on GitHub and, on request, downloads and installs it.
 
 The check only asks GitHub for the latest published release; nothing about the system is sent.
-A version is offered once its release carries the GPU helper, because install.sh downloads the
-helper from that release. Installing happens only when the user presses "Update": pkexec asks for
-the administrator password and starts the installed helper (data/boreas-update), which downloads
+A version is offered once its release is published. Installing happens only when the user presses
+"Update": pkexec asks for the administrator password and starts data/boreas-update, which downloads
 the source archive of that release's tag into a folder only root can reach and runs its install.sh.
 """
 
@@ -23,8 +22,6 @@ from . import __version__
 
 REPO = "Yusuf-Yonturk/boreas"
 RELEASE_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
-# what install.sh downloads from the release; a release without them cannot be installed yet
-HELPER_ASSETS = {"boreas-gpu-engine", "boreas-gpu-engine.sha256"}
 CHANGELOG_URL = f"https://github.com/{REPO}/blob/main/CHANGELOG.md"
 # Written by a distribution package (install.sh, BOREAS_PACKAGED): the package manager updates
 # that copy, and installing over it from here would overwrite files the package owns.
@@ -74,14 +71,14 @@ def is_newer(remote: str | None, local: str = __version__) -> bool:
 
 
 def tarball_url(version: str) -> str:
-    """The source archive of a release tag: the same commit CI built that release's helper from."""
+    """The source archive of a release tag."""
     if not re.fullmatch(r"\d+(\.\d+)*", version or "", re.ASCII):
         raise ValueError(f"Not a release version: {version}")
     return f"https://codeload.github.com/{REPO}/tar.gz/refs/tags/v{version}"
 
 
 def parse_release(text: str) -> str | None:
-    """The version of a published release that carries the GPU helper; None for anything else."""
+    """The version of a published stable release; None for anything else."""
     try:
         data = json.loads(text)
     except ValueError:
@@ -89,9 +86,7 @@ def parse_release(text: str) -> str | None:
     if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
         return None
     tag = data.get("tag_name")
-    assets = data.get("assets")
-    names = {a.get("name") for a in assets if isinstance(a, dict)} if isinstance(assets, list) else set()
-    if not isinstance(tag, str) or not re.fullmatch(r"v\d+(\.\d+)*", tag) or not HELPER_ASSETS <= names:
+    if not isinstance(tag, str) or not re.fullmatch(r"v\d+(\.\d+)*", tag):
         return None
     return tag[1:]
 

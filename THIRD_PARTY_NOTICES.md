@@ -1,52 +1,26 @@
 # Third-party source notices
 
-Boreas's code is its own. The only third-party source in this repository is the vendored Cardwire crates
-of the optional eBPF GPU engine (below), plus the list of allowed process names in
-`gpu-engine/engine/src/main.rs`, taken from Cardwire's `cardwire-daemon/src/whitelist.rs`. The other
-projects are listed because Boreas learned hardware protocol details from them or took hardware tables
-from them (named in each section) and checked its own against them; no source files were copied from them.
+The projects below are hardware references or external services used by Boreas.
+Boreas learned hardware protocol details or took hardware tables from the references
+(named in each section) and checked its own against them. No source files from these
+projects are included in this repository.
 
 ## Cardwire
 
 Source: https://github.com/OpenGamingCollective/cardwire
-Pinned commit: 0b3f2e59174897fac7ec61ea35690725c1ec309f
+Reference commit: 0b3f2e59174897fac7ec61ea35690725c1ec309f
 Original author/maintainer: luytan and Cardwire contributors.
 License: GNU General Public License, version 3 (GPL-3.0).
-Full license: gpu-engine/vendor/LICENSE.cardwire (also LICENSE in this repository).
+Full license: [upstream LICENSE](https://github.com/OpenGamingCollective/cardwire/blob/main/LICENSE).
 
-The cardwire backend does not link cardwire code: it talks to the running service over D-Bus; the vendored crates remain only for the eBPF backend.
+Boreas talks to the separately installed official `cardwired` daemon over system D-Bus.
+Cardwire code is no longer bundled. The built-in eBPF engine and its vendored crates
+were retired in favour of the official daemon.
 
-The following directories are vendored from that commit:
-- gpu-engine/vendor/cardwire-ebpf
-- gpu-engine/vendor/cardwire-ebpf-userspace
-- gpu-engine/vendor/cardwire-core
-
-The upstream files carry no per-file notices; the crates' Cargo.toml license and author fields are
-kept. The allowed process names in `engine/src/main.rs` are those of Cardwire's
-`cardwire-daemon/src/whitelist.rs` without `virtnodedevd`. The upstream workspace dependency definitions
-and lockfile were also used for the GPU engine workspace. The engine workspace
-selects only the required crates and adds Boreas's own helper executable.
-
-Integration by Yusuf Yontürk, 2026-11-01: Boreas supplies its own inherited-stdio
-protocol, conservative NVIDIA topology discovery, display checks and policy owner.
-The vendored crates are otherwise unmodified at this point. No Shiftray source is used.
-
-Boreas change, 2026-11-22: `cardwire-ebpf/src/helpers.rs` `is_comm_whitelisted()` accepts an
-allowed process name only when the process runs as root (uid 0), so an unprivileged process
-cannot rename itself past the Eco block.
-
-Boreas change, 2026-11-27: the helper's discovery in `engine/src/main.rs` also accepts a Radeon
-dGPU. It follows two ideas of Cardwire's `cardwire-core`: the GPU with a connected internal eDP
-panel is the default one, and an amdgpu device with the `AMDGPU_IDS_FLAGS_FUSION` flag is integrated
-(`src/gpu/vendor_specific/amd.rs`). The code is written anew in the helper and in `boreas/gpu.py`,
-with the ioctl numbers taken from the kernel header `include/uapi/drm/amdgpu_drm.h`. The vendored
-crates are not changed by this.
-
-The Rust helper and its vendored code are distributed under GPL version 3.
-Binary distributions must provide their corresponding sources, Cargo.lock,
-workspace manifests and build instructions, including the vendored eBPF sources.
-Other Cargo dependencies retain their respective licenses; these notices do not
-replace those dependencies' applicable license requirements.
+Radeon discovery in `boreas/gpu.py` follows two ideas from Cardwire's `cardwire-core`:
+the GPU with a connected internal eDP panel is the default one, and an amdgpu device
+with the `AMDGPU_IDS_FLAGS_FUSION` flag is integrated. Boreas's Python code is its own;
+the ioctl numbers come from the kernel header `include/uapi/drm/amdgpu_drm.h`.
 
 ## G-Helper (CPU temperature and keyboard reference)
 

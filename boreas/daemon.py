@@ -44,6 +44,8 @@ HOT_HYSTERESIS = 3
 # A mode's own settings that are not power limits: written whether or not "Apply power limits" is on.
 ALWAYS_ATTRS = ("nv_temp_target",)
 GPU_TARGETS = (gpu.ECO, gpu.STANDARD, gpu.OPTIMIZED, gpu.ULTIMATE, gpu.SMART)
+MIGRATION_NOTICE = ("The built-in eBPF GPU engine was removed. eBPF GPU switching now uses cardwire: "
+                    "install cardwire and pick it as the GPU backend.")
 
 
 def log(msg: str) -> None:
@@ -67,6 +69,14 @@ def wait_for_hardware(timeout: float = 20) -> bool:
 class Daemon:
     def __init__(self, config: Config | None = None):
         self.cfg = config or Config()
+        migrated = self.cfg["gpu_backend"] == "ebpf"
+        if migrated:
+            self.cfg["gpu_backend"] = "cardwire" if gpu_cardwire.installed() else "firmware"
+            if self.cfg["gpu_backend"] == "firmware" and self.cfg["gpu_target"] in (gpu.ECO, gpu.OPTIMIZED):
+                self.cfg["gpu_target"] = gpu.STANDARD
+            self.cfg.save()
+        if os.environ.get("BOREAS_GPU_BACKEND") == "ebpf":
+            log("BOREAS_GPU_BACKEND=ebpf is retired; using cardwire")
         gpu.gpu_engine.set_config_backend(self.cfg.data.get("gpu_backend"))
         self.lock = threading.RLock()
         # The temperature controller has its own lock, always taken after self.lock: a GPU switch
@@ -102,6 +112,9 @@ class Daemon:
             self.set_notice(f"Settings file unreadable, started from the current hardware state: {self.cfg.load_error}")
         if self.cfg.fresh:
             self.import_current()
+        # Kept apart from self.notice, so the notices that replace or clear themselves (a GPU apply
+        # at boot, a retry that succeeds) cannot hide it; it goes when the user dismisses the notice.
+        self.migration_notice = MIGRATION_NOTICE if migrated else ""
 
     def import_current(self) -> None:
         """First start: keep the values asusd left behind, adopt the current mode and GPU mode."""
@@ -142,6 +155,10 @@ class Daemon:
         if self.source_mode_pending:
             log("mode for the power source applied on a retry")
         self.source_mode_pending = False
+
+    def shown_notice(self) -> str:
+        """The notice clients see: the one-time eBPF migration notice first, then the current one."""
+        return " ".join(m for m in (getattr(self, "migration_notice", ""), self.notice) if m)
 
     def set_notice(self, msg: str) -> None:
         self.notice = msg
@@ -348,9 +365,9 @@ class Daemon:
 
     # ---- GPU -------------------------------------------------------------------
 
-    def set_gpu_backend(self, backend: str, stop_cardwired=False, start_cardwired=False) -> dict:
-        if backend not in ("firmware", "ebpf", "cardwire"):
-            raise ValueError("GPU backend must be 'firmware', 'ebpf' or 'cardwire'")
+    def set_gpu_backend(self, backend: str, start_cardwired=False) -> dict:
+        if backend not in ("firmware", "cardwire"):
+            raise ValueError("GPU backend must be 'firmware' or 'cardwire'")
         if os.environ.get("BOREAS_GPU_BACKEND") is not None:
             raise ValueError("Remove the BOREAS_GPU_BACKEND systemd override and restart boreasd to use the backend switch")
         c = self.cfg
@@ -362,69 +379,26 @@ class Daemon:
             return {"backend": backend}
         if previous == "cardwire" and backend == "firmware":
             gpu_cardwire.release_required()
-        if backend in ("ebpf", "cardwire"):
+        if backend == "cardwire":
             if not gpu.supported():
                 raise ValueError("GPU switching is not supported on this device")
             mux = hw.get_attr("gpu_mux_mode")
             if (mux and mux.current == 0) or target == gpu.ULTIMATE:
-                name = "cardwire" if backend == "cardwire" else "the eBPF engine"
-                raise ValueError(f"Leave Ultimate and reboot before selecting {name}")
+                raise ValueError("Leave Ultimate and reboot before selecting cardwire")
             eco = hw.get_attr("dgpu_disable")
-            if backend == "cardwire":
-                if eco and eco.current == 1:
-                    raise ValueError("Leave firmware Eco and reboot before selecting cardwire")
-            elif previous != "cardwire" and not gpu.eco_capable(eco.current if eco else None) and not gpu.amd_ebpf_supported():
-                raise ValueError("The eBPF engine needs an NVIDIA dGPU")
-        if backend == "ebpf" and not stop_cardwired:
-            # Preserve the inactive service's saved-mode and startup refusals too.
-            active = gpu_cardwire.release_required() if previous == "cardwire" else gpu_cardwire.service_active()
-            if active:
-                if previous == "cardwire" and gpu_cardwire._mode() != 1:
-                    raise ValueError("Choose Standard in Boreas first, then stop cardwired (sudo systemctl disable --now cardwired) and select the eBPF engine, or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)")
-                raise ValueError("Stop cardwired first (sudo systemctl disable --now cardwired), then select the eBPF engine, or let Boreas stop it (boreasctl gpu-backend ebpf --stop-cardwired)")
+            if eco and eco.current == 1:
+                raise ValueError("Leave firmware Eco and reboot before selecting cardwire")
         switched = previous_released = False
-        service_change = None
+        service_change = False
         unit_state = None
-        original_mode = None
-        helper_unblocked = False
         try:
-            if backend == "ebpf" and stop_cardwired:
-                unit_state = gpu_cardwire.service_state()
-                active, enabled = unit_state
-                if active:
-                    if previous == "cardwire":
-                        gpu.gpu_engine.get()
-                        previous_released = True
-                        gpu.gpu_engine.reset()
-                    else:
-                        mode = gpu_cardwire._mode()
-                        if mode != 1:
-                            original_mode = mode
-                            gpu_cardwire.Client()._write_mode(1)
-                            if gpu_cardwire._mode() != 1:
-                                raise OSError("cardwire did not apply the requested policy")
-                elif previous == "cardwire":
-                    gpu_cardwire.release_required()
-                if active or enabled:
-                    # A failed systemctl reply can still have changed the unit.
-                    service_change = "stop"
-                    gpu_cardwire.change_service("disable", now=True)
-                    if gpu_cardwire.service_active():
-                        raise OSError("cardwired is still running after Boreas stopped it")
             if backend == "cardwire":
                 if not gpu_cardwire.installed():
                     raise ValueError("cardwire is not running: install it and enable cardwired.service")
                 if start_cardwired and not gpu_cardwire.service_active():
                     unit_state = gpu_cardwire.service_state()
                     if not unit_state[0]:  # Never take over a service someone else just started.
-                        helper = gpu.gpu_engine._instance if previous == "ebpf" else None
-                        if (helper is not None and helper.process is not None and helper.process.poll() is None
-                                and helper.request("status").get("policy") == "eco"):
-                            # cardwired finds the dGPU only when it starts, and eBPF Eco blocks its
-                            # DRM nodes: lift the block first. The Eco target is written to cardwire.
-                            helper_unblocked = True
-                            helper.set_eco(False)
-                        service_change = "start"
+                        service_change = True
                         gpu_cardwire.change_service("enable", now=True)
                         gpu_cardwire.wait_ready()
                         gpu_cardwire.clear_caches()
@@ -434,33 +408,21 @@ class Daemon:
                     raise ValueError("cardwire is not running: install it and enable cardwired.service")
                 if 0 not in gpu_cardwire.Client().available_modes(fresh=True):
                     raise ValueError("cardwire does not offer Integrated mode on this device")
-                # Check the new owner before releasing the embedded helper. Manual and Smart
-                # are readable modes; the explicit policy below will replace them.
-                helper = gpu.gpu_engine._instance if previous == "ebpf" else None
-                helper_eco = False
-                if helper is not None and helper.process is not None and helper.process.poll() is None:
-                    try:
-                        helper_eco = helper.request("status").get("policy") == "eco"
-                    except OSError:
-                        pass
-                gpu_cardwire.Client().preflight(eco=not helper_eco and next_target == gpu.ECO)
+                gpu_cardwire.Client().preflight(eco=next_target == gpu.ECO)
             if previous == "cardwire" and target == gpu.SMART:
                 next_target = gpu.STANDARD
             if backend == "firmware":
                 # Changing the backend must never change the MUX or request a reboot.
                 mux = hw.get_attr("gpu_mux_mode")
                 next_target = gpu.ULTIMATE if (mux and mux.current == 0) or target == gpu.ULTIMATE else gpu.STANDARD
-            if previous in ("ebpf", "cardwire") and not previous_released:
-                if previous == "cardwire":
-                    # Even a saved backend with no client yet must release Integrated.
-                    gpu.gpu_engine.get()
+            if previous == "cardwire":
+                # Even a saved backend with no client yet must release Integrated.
+                gpu.gpu_engine.get()
                 gpu.gpu_engine.reset()
                 previous_released = True
             gpu.gpu_engine.set_config_backend(backend)
             switched = True
-            if backend == "ebpf":
-                gpu.gpu_engine.get().request("status")
-            result = self.apply_gpu_target(next_target, explicit=True) if backend in ("ebpf", "cardwire") else {}
+            result = self.apply_gpu_target(next_target, explicit=True) if backend == "cardwire" else {}
             if result.get("deferred") or result.get("reboot"):
                 raise OSError("Backend transition could not be applied immediately")
             c["gpu_backend"] = backend
@@ -472,42 +434,20 @@ class Daemon:
             try:
                 try:
                     try:
-                        if switched and backend in ("ebpf", "cardwire"):
+                        if switched and backend == "cardwire":
                             engine = gpu.gpu_engine._instance
                             if isinstance(engine, gpu_cardwire.Client) and not engine.mode_written:
                                 gpu.gpu_engine.reset(release=False)
                             else:
                                 gpu.gpu_engine.reset()
                     finally:
-                        if service_change == "stop":
-                            active, enabled = unit_state
-                            if enabled:
-                                gpu_cardwire.change_service("enable", now=active)
-                            elif active:
-                                gpu_cardwire.change_service("start")
-                            if active:
-                                try:
-                                    gpu_cardwire.wait_ready(30)
-                                except OSError as wait_error:
-                                    if original_mode is not None:
-                                        # The mode Boreas replaced cannot be written back now: say so.
-                                        raise OSError("cardwired did not answer on D-Bus after it was started; cardwire was left in Hybrid") from wait_error
-                                    raise
-                                finally:
-                                    # Failed polls while cardwired came back must not hide it.
-                                    gpu_cardwire.clear_caches()
-                        elif service_change == "start":
+                        if service_change:
                             _, enabled = unit_state
                             gpu_cardwire.change_service("stop" if enabled else "disable", now=not enabled)
-                    if original_mode is not None:
-                        gpu_cardwire.Client()._write_mode(original_mode)
-                        if gpu_cardwire._mode() != original_mode:
-                            raise OSError("cardwire did not apply the requested policy")
                 finally:
                     gpu.gpu_engine.set_config_backend(previous)
-                # Restore only the old engine policy; a rejected opt-in must never
-                # trigger firmware writes or driver detach as a side effect.
-                if (switched or previous_released or helper_unblocked) and previous in ("ebpf", "cardwire"):
+                # Restore only the old cardwire policy after a rejected switch.
+                if (switched or previous_released) and previous == "cardwire":
                     mux = hw.get_attr("gpu_mux_mode")
                     if target == gpu.ULTIMATE or (mux and mux.current == 0):
                         gpu.gpu_engine.get().set_eco(False)
@@ -515,8 +455,6 @@ class Daemon:
                         self.apply_gpu_target(target, explicit=True)
             except Exception as restore_error:
                 detail = str(restore_error)
-                if previous == "ebpf" and backend == "cardwire":
-                    detail = f"{detail}; to return to the eBPF engine stop cardwired first"
                 self.set_notice(f"Backend rollback failed: {detail}")
                 raise OSError(f"{exc}; rollback failed: {detail}") from exc
             raise
@@ -540,12 +478,6 @@ class Daemon:
         if not target or not gpu.supported():
             return {}
         st = gpu.state()
-        if st.get("backend_error") and explicit and gpu.gpu_engine.backend() == "ebpf":
-            # The user asked for a mode: release the faulted helper and start a
-            # fresh one for this request only. Periodic paths never restart it.
-            log(f"GPU engine fault, starting a fresh helper: {st['backend_error']}")
-            gpu.gpu_engine.reset()
-            st = gpu.state()
         # cardwire keeps no fault state. An explicit choice or the stale Optimized
         # fallback can replace Manual directly, without resetting it to Hybrid first.
         if st.get("backend_error") and not ((explicit or optimized_fallback) and gpu.gpu_engine.backend() == "cardwire"):
@@ -647,7 +579,7 @@ class Daemon:
     def eco_pending(self) -> bool:
         """Eco is wanted but could not be applied yet because the dGPU is busy."""
         if gpu.gpu_engine.selected():
-            return False  # Engines report errors directly rather than deferring a busy dGPU.
+            return False  # cardwire reports errors directly instead of deferring a busy dGPU.
         target = self.cfg["gpu_target"]
         if target not in (gpu.ECO, gpu.OPTIMIZED) or self.eco_stuck or not gpu.supported():
             return False
@@ -660,7 +592,7 @@ class Daemon:
         """nvidia-smi only runs when the dGPU is already awake (so it does not wake it up).
 
         Never queried on battery in hybrid mode: every query delays the dGPU going to sleep.
-        With an engine backend its status (``state["engine"]``) decides: only in the
+        With cardwire its status (``state["engine"]``) decides: only in the
         standard policy with the device active. In eco/smart the device nodes are hidden and the
         dGPU must stay asleep, so nothing is probed.
         """
@@ -672,7 +604,7 @@ class Daemon:
         if gpu.gpu_engine.selected() and not ultimate:
             engine = (state or {}).get("engine") or {}
             device = engine.get("device")
-            # nvidia-smi knows nothing about a Radeon dGPU the helper drives: not queried there
+            # nvidia-smi knows nothing about a Radeon dGPU cardwire drives: not queried there
             nvidia = not (isinstance(device, dict) and device.get("vendor") == "amd")
             awake = nvidia and engine.get("policy") == "standard" and engine.get("runtime_status") == "active"
         else:
@@ -717,7 +649,7 @@ class Daemon:
                 # Restore cardwire's saved policy on resume, independently of the charger.
                 self.apply_gpu_target(self.cfg["gpu_target"])
             elif self.cfg["gpu_target"] == gpu.OPTIMIZED:
-                # The charger may have changed during sleep on firmware/eBPF.
+                # The charger may have changed during sleep on firmware.
                 self.apply_gpu_target(gpu.OPTIMIZED)
 
     # ---- watcher ---------------------------------------------------------------
@@ -801,7 +733,6 @@ class Daemon:
                 return
 
             self.ticks += 1
-            gpu.gpu_engine.reap()
             self.retry_cardwire()
             if self.ticks % ECO_RETRY_TICKS == 0 and self.eco_pending():
                 try:
@@ -945,7 +876,7 @@ class Daemon:
             "cpu_policy": {"governor": hw.cpu_governor(), "epp": hw.cpu_epp(), "boost": hw.cpu_boost_enabled()},
             "cpu_temp": self.cpu_temp_status(),
             "temp_peak": self.temp_peak,
-            "notice": self.notice,
+            "notice": self.shown_notice(),
         }
 
     # ---- commands --------------------------------------------------------------
@@ -1079,7 +1010,6 @@ class Daemon:
                     raise
             if cmd == "set_gpu_backend":
                 return self.set_gpu_backend(req.get("backend"),
-                                            stop_cardwired=req.get("stop_cardwired") is True,
                                             start_cardwired=req.get("start_cardwired") is True)
             if cmd == "set_charge_limit":
                 c["charge_limit"] = hw.set_charge_limit(int(req["value"]))
@@ -1112,6 +1042,7 @@ class Daemon:
                 return {}
             if cmd == "clear_notice":
                 self.notice = ""
+                self.migration_notice = ""
                 return {}
         raise ValueError(f"Unknown command: {cmd}")
 
@@ -1226,7 +1157,7 @@ def main() -> None:
     d = Daemon()
     log(f"boreasd starting, profile={d.last_profile}, ac={d.last_ac}")
     # From the first write on: a stop during the (possibly long) boot application must also
-    # give the power limits back and close the GPU helper.
+    # give the power limits back and close the GPU client.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     server = None
     try:

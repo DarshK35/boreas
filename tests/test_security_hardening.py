@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from boreas import aura, client, config, daemon, fans, gpu, gpu_engine, hw
+from boreas import aura, client, config, daemon, fans, gpu, hw
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -235,7 +235,7 @@ class RequestSizeTests(unittest.TestCase):
 
 class InstallerIsolationTests(unittest.TestCase):
     def test_root_python_calls_are_isolated_except_explicit_source_directory(self):
-        for path, expected in (("install.sh", 3), ("tools/install-reviewed.sh", 2)):
+        for path, expected in (("install.sh", 2), ("tools/install-reviewed.sh", 2)):
             commands = [line for line in (REPO / path).read_text().splitlines()
                         if not line.lstrip().startswith("#") and re.search(r"\bpython3(?:\s|$)", line)]
             isolated = 0
@@ -301,74 +301,6 @@ class SetupUmaskTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644, path)
 
 
-class HelperPathTests(unittest.TestCase):
-    path = "/usr/lib/boreas/boreas-gpu-engine"
-
-    def setUp(self):
-        self.metadata = {self.path: Mock(st_uid=0, st_mode=stat.S_IFREG | 0o755)}
-        for path in ("/usr/lib/boreas", "/usr/lib", "/usr", "/"):
-            self.metadata[path] = Mock(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
-        real_stat = os.stat
-
-        def metadata(path, *args, **kwargs):
-            return self.metadata[path] if path in self.metadata else real_stat(path, *args, **kwargs)
-
-        self.stat = patch.object(gpu_engine.os, "stat", side_effect=metadata)
-        self.stat.start()
-        self.addCleanup(self.stat.stop)
-        realpath = patch.object(gpu_engine.os.path, "realpath", return_value=self.path)
-        realpath.start()
-        self.addCleanup(realpath.stop)
-        run = patch.object(gpu_engine.subprocess, "run", return_value=Mock(returncode=0, stdout=json.dumps(
-            {"protocol_version": 1, "capabilities": ["status", "eco", "standard"]})))
-        self.run = run.start()
-        self.addCleanup(run.stop)
-
-    def test_untrusted_file_or_any_parent_is_rejected_before_execution(self):
-        for path, original in list(self.metadata.items()):
-            for uid, mode in ((1000, original.st_mode), (0, original.st_mode | 0o020),
-                              (0, original.st_mode | 0o002)):
-                with self.subTest(path=path, uid=uid, mode=oct(mode)):
-                    self.metadata[path] = Mock(st_uid=uid, st_mode=mode)
-                    try:
-                        with self.assertRaises(OSError):
-                            gpu_engine.check_protocol(self.path)
-                        self.run.assert_not_called()
-                    finally:
-                        self.metadata[path] = original
-
-    def test_non_regular_file_is_rejected(self):
-        for kind in (stat.S_IFDIR, stat.S_IFIFO, stat.S_IFSOCK):
-            with self.subTest(kind=kind):
-                self.metadata[self.path] = Mock(st_uid=0, st_mode=kind | 0o755)
-                with self.assertRaises(OSError):
-                    gpu_engine.check_protocol(self.path)
-                self.run.assert_not_called()
-
-    def test_symlink_into_sticky_writable_directory_is_rejected(self):
-        target = "/tmp/helper-dir/engine"
-        self.metadata.update({gpu_engine.LOCAL_HELPER: Mock(st_uid=0, st_mode=stat.S_IFREG | 0o755),
-                              target: Mock(st_uid=0, st_mode=stat.S_IFREG | 0o755),
-                              "/tmp/helper-dir": Mock(st_uid=0, st_mode=stat.S_IFDIR | 0o755),
-                              "/tmp": Mock(st_uid=0, st_mode=stat.S_IFDIR | 0o1777)})
-        with patch.object(gpu_engine.os.path, "realpath", return_value=target):
-            with self.assertRaises(OSError):
-                gpu_engine.check_protocol(gpu_engine.LOCAL_HELPER)
-        self.run.assert_not_called()
-
-    def test_trusted_resolved_path_is_used_for_protocol_and_spawn(self):
-        self.metadata[gpu_engine.LOCAL_HELPER] = self.metadata[self.path]
-        engine = gpu_engine.Engine()
-        self.addCleanup(setattr, engine, "process", None)
-        self.run.side_effect = [Mock(returncode=1), self.run.return_value]
-        with patch.object(gpu_engine, "helper_path", return_value=gpu_engine.LOCAL_HELPER), \
-                patch.object(hw, "get_attr", return_value=None), \
-                patch.object(gpu_engine.subprocess, "Popen") as spawn:
-            engine._start()
-        self.assertEqual(self.run.call_args.args[0], [self.path, "--protocol-info"])
-        self.assertEqual(spawn.call_args.args[0], [self.path])
-
-
 class ProcessNameTests(unittest.TestCase):
     def test_comm_replaces_nonprintable_characters_and_limits_length(self):
         self.assertEqual(gpu.clean_comm("a\nb\tc\x00d\x1be\x7ff\u200bg\u202e"), "a?b?c?d?e?f?g?")
@@ -378,17 +310,6 @@ class ProcessNameTests(unittest.TestCase):
     def test_proc_comm_removes_only_the_kernel_newline(self):
         with patch("builtins.open", return_value=io.StringIO("\n<b>\tname\n\n")):
             self.assertEqual(gpu._comm("123"), "?<b>?name?")
-
-    def test_helper_users_are_cleaned_and_invalid_pids_are_dropped(self):
-        status = {"policy": "standard", "users": ["bad\n\x1b<b>(42)", "x" * 20 + "(7)",
-                                                     "ok(12)", "x(nope)", "x(１２)", "x()", 1, "no pid"]}
-        engine = gpu_engine.Engine()
-        engine.buffer = (json.dumps({"ok": True, "status": status}) + "\n").encode()
-        engine.process = Mock()
-        self.addCleanup(setattr, engine, "process", None)
-        with patch.object(engine, "_start"):
-            result = engine.request("status")
-        self.assertEqual(result["users"], ["bad??<b>(42)", "x" * 15 + "(7)", "ok(12)"])
 
     def test_gui_tooltip_escapes_process_markup(self):
         from boreas.gui.app import gpu_users_summary

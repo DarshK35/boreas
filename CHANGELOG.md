@@ -5,7 +5,32 @@ Newest version first.
 
 ## Unreleased
 
-- **A cardwire GPU backend over system D-Bus.** Select Firmware / eBPF / cardwire in the GPU engine row, or use `boreasctl gpu-backend cardwire` to use an installed, running `cardwired` service. With this backend the GPU mode card shows cardwire's modes: Eco maps to Integrated, Standard to Hybrid, and Smart to cardwire's Smart, where Boreas leaves the decisions to cardwire (in cardwire 0.12 the dGPU stays off until you allow an app in cardwire). Optimized is not shown with this backend; cardwire's own `cardwire config battery-auto-switch` does that job. Firmware remains the default and the embedded eBPF helper remains available. The eBPF engine and `cardwired` cannot run together, so switching between them asks first and then handles the service: choosing eBPF while `cardwired` runs stops and disables it, choosing cardwire while it is stopped enables and starts it (`boreasctl gpu-backend ebpf --stop-cardwired`, `boreasctl gpu-backend cardwire --start-cardwired`); a failed switch puts the service and the previous engine back. Tested with cardwire 0.12.3 on a ROG Strix G713PV (Eco, Standard, Smart, leaving the backend, a reboot in Eco and in Smart). Setup, transitions and limits are in docs/gpu-engine.md
+- **Two GPU backends: Firmware and cardwire.** Firmware remains the default. eBPF GPU switching now uses
+  the official [cardwire daemon](https://github.com/OpenGamingCollective/cardwire) over system D-Bus.
+  Select cardwire in the GPU engine row, or run `boreasctl gpu-backend cardwire`.
+  If the service is stopped, the UI asks to enable and start it; the CLI needs `--start-cardwired`.
+  A failed switch restores the previous service state and backend. Returning to Firmware writes
+  Hybrid if `cardwired` is running. It does not stop or disable the service.
+- **cardwire modes and test limits.** Eco maps to Integrated, Standard to Hybrid, and Smart to Smart.
+  Boreas leaves Smart decisions to cardwire. Optimized is not available on cardwire; cardwire has its
+  own `cardwire config battery-auto-switch` setting, which has not been tested with Boreas.
+  Upstream cardwire supports Wayland only, not X11. Tested only with cardwire 0.12.3 on one ROG Strix
+  G713PV: Eco, Standard, Smart, leaving the backend and reboots in Eco and Smart. Radeon dGPUs and
+  cardwire 0.13 are untested on hardware. Setup and test records are in [GPU backends](docs/gpu-engine.md).
+- **The built-in eBPF GPU engine was retired.** The Rust helper and bundled cardwire sources were removed.
+  A saved `gpu_backend: "ebpf"` migrates once at daemon startup to `cardwire` if installed, keeping the
+  GPU target except that Optimized falls back to Standard with the existing notice.
+  Otherwise it migrates to `firmware`, with Eco and Optimized reset to Standard and other targets kept.
+  The result is saved. Both paths show this one-time notice until it is dismissed, translated for the selected language:
+  "The built-in eBPF GPU engine was removed. eBPF GPU switching now uses cardwire: install cardwire and pick it as the GPU backend."
+- **Old environment overrides.** `BOREAS_GPU_BACKEND=ebpf` is now an alias for cardwire. At daemon startup,
+  stderr reports "BOREAS_GPU_BACKEND=ebpf is retired; using cardwire". This does not install or start it.
+- **Retired helper cleanup and update compatibility.** The installer removes old managed helper files
+  and their license notice. An administrator's `/etc/boreas/boreas-gpu-engine` is kept but no longer used.
+  `BOREAS_GPU_ENGINE=none` is ignored. New update checks no longer require helper assets. Releases retain
+  `boreas-gpu-engine` and `boreas-gpu-engine.sha256` retirement placeholders for older updaters.
+- **NVIDIA RTD3 status with cardwire.** The GPU card shows the driver's disabled or not-supported RTD3
+  status when readable.
 - **A refused GPU mode is no longer saved.** When Eco is refused (for example because a display is connected to the dGPU), the saved mode stays as it was, so the next boot or a backend switch does not ask for Eco again
 
 ## 0.1.12

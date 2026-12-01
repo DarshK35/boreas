@@ -5,6 +5,26 @@ The daemon uses `boreas/thermal.py` (`thermal.Controller`). Existing per-mode
 sentinel disables control. 96 is not a claim about the CPU's factory limit.
 There is no BIOS modification, raw PCI 0xB8/0xBC write or raw-access fallback.
 
+## In short
+
+- Above the target, Boreas lowers the ASUS CPU power limits through `asus-armoury`. It
+  raises them again when the CPU cools. It never goes above what the mode and your own
+  limits set.
+- The software target is offered only where the laptop exposes bounded ASUS CPU power
+  controls. The CPU's own ceiling ([cpu-smu.md](cpu-smu.md)) does not need them.
+- Without the CPU's own ceiling, the CPU can go above the target for a while. Boost,
+  firmware, shared GPU cooling and service delays can cause this.
+- An optional per-mode **sustained power floor** keeps a gaming mode at, say, 45 W
+  instead of the firmware's minimum. That minimum is 30 W on the G713PV. The floor
+  applies to the software target only.
+- Do not run another power tuning service at the same time.
+
+```bash
+boreasctl cputemp 85        # target for the active mode
+boreasctl cputemp default   # turn it off
+boreasctl cpufloor 45       # sustained power floor; `cpufloor min` = firmware minimum
+```
+
 ## Backends and scope
 
 - Fallback (`power-feedback`): Closed-loop ASUS power-attribute feedback

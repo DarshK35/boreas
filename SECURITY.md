@@ -3,8 +3,9 @@
 **English** · [Türkçe](SECURITY.tr.md)
 
 Boreas runs a service as root (`boreasd`), writes to laptop firmware interfaces, and can load a kernel
-module (`boreas-smu`) and an eBPF helper (`boreas-gpu-engine`). A flaw in any of them can matter more
-than a bug in an ordinary desktop app, so please report it privately.
+module (`boreas-smu`). Its GPU backends are firmware and cardwire. eBPF GPU switching uses the separately
+installed official `cardwired` daemon over system D-Bus. A flaw in these paths can matter more than a
+bug in an ordinary desktop app, so please report it privately.
 
 ## Supported versions
 
@@ -34,7 +35,7 @@ For example:
 - a way for a user outside the `wheel` group to change hardware settings through `boreasd` and its
   socket (`/run/boreas.sock`), or to run `boreas-setup` through pkexec
 - running code or writing files as root through the installer, the in-app update or the service
-- a way to make the kernel module or the eBPF helper read or write something it should not
+- a way to make the kernel module read or write something it should not
 - the in-app update installing something other than the published release
 
 Fan, power or temperature settings that behave badly on a particular laptop are bugs, not security

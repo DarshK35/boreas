@@ -46,6 +46,16 @@ log says which one is in use and why (`cpu target: SMU ceiling unavailable (...)
 
 ## Supported CPU families
 
+In plain names, Boreas recognises these families by itself:
+
+- Ryzen 2000-5000 mobile and G-series APUs
+- Ryzen 6000-8000 mobile
+- the 7045HX and 9000HX series
+- Ryzen AI 300 and AI Max
+
+Desktop Ryzen 3000 and 5000 without graphics are not supported. The module refuses to
+load on any other CPU, and on a BIOS that does not offer the lock (`\_SB.AM00`).
+
 Detection uses `cpu family` and `model` from `/proc/cpuinfo` (in the module: `boot_cpu_data`),
 exact pairs only. The values were taken from four sources and cross-checked: G-Helper
 (`app/Pawn/RyzenSmu.cs`), PawnIO.Modules (`RyzenSMU.p`), RyzenAdj (`lib/cpuid.c`, `lib/api.c`,

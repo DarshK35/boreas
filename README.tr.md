@@ -64,6 +64,7 @@ Tam tablo ve henüz olmayanların listesi [docs/features.md](docs/features.md) d
 | Model | Dağıtım, çekirdek | Durum |
 |---|---|---|
 | ROG Strix G713PV | CachyOS, çekirdek 7.3 (asus-armoury) | burada geliştirildi ve denendi |
+| TUF Gaming A15 FA506QM | Fedora 45, çekirdek 7.3 (asus-nb-wmi) | bir kullanıcı denedi ([#10](https://github.com/Yusuf-Yonturk/boreas/issues/10)): modlar, yeniden başlatmadan sonra Eco. Bu modelde güç limitleri, özel fan eğrileri ve MUX yok |
 
 Boreas tek bir model için yazılmış kod değil, çekirdeğin standart arayüzlerini kullanır. Dizüstünüzde olmayan ayarları gizler.
 

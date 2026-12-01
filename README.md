@@ -64,6 +64,7 @@ The full table and the list of what is not done yet are in [docs/features.md](do
 | Model | Distribution, kernel | Status |
 |---|---|---|
 | ROG Strix G713PV | CachyOS, kernel 7.3 (asus-armoury) | developed and tested here |
+| TUF Gaming A15 FA506QM | Fedora 45, kernel 7.3 (asus-nb-wmi) | tested by a user ([#10](https://github.com/Yusuf-Yonturk/boreas/issues/10)): modes, Eco after a reboot. This model has no power limits, custom fan curves or MUX |
 
 Boreas uses standard kernel interfaces, not code written for one model. It hides controls your laptop does not have.
 

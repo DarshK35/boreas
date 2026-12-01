@@ -345,6 +345,20 @@ class LiveInstallTests(InstallTestCase):
         self.assertEqual(sum('is no longer used' in line for line in result.stdout.splitlines()), 1)
         self.assertEqual(self.log.read_text().splitlines(), ['setup adopt --previous='])
 
+    def test_preserved_helper_copies_are_kept_with_a_notice(self):
+        kept = self.live / 'etc/boreas/preserved-gpu-engines/abc123'
+        kept.parent.mkdir(parents=True)
+        kept.write_text('old helper\n')
+        result = self.run_live()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(kept.read_text(), 'old helper\n')
+        self.assertIn('preserved-gpu-engines is no longer used; the folder was kept.', result.stdout)
+        staged = self.stage / 'etc/boreas/preserved-gpu-engines/abc123'
+        staged.parent.mkdir(parents=True)
+        staged.write_text('old helper\n')
+        result = self.run_live('--files-only', DESTDIR=str(self.stage))
+        self.assertNotIn('preserved-gpu-engines', result.stdout)
+
     def test_destdir_slash_is_this_machine_and_removes_stale_files(self):
         stale, admin = self.seed(self.live)
         result = self.run_live('--files-only', DESTDIR='/')

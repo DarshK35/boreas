@@ -307,8 +307,7 @@ class MainWindow(QWidget):
                 ("firmware", _("Firmware"), _("Eco through the laptop firmware; needs a reboot")),
                 ("cardwire", "cardwire", _("Uses the installed cardwire service: Eco without a reboot"))):
             self.gpu_backend_seg.add(key, label).setToolTip(tooltip)
-        self.gpu_backend_row = row(_("GPU engine") + " · " + _("Experimental"),
-                                   self.gpu_backend_seg, height=SEG_ROW)
+        self.gpu_backend_row = row(_("GPU engine"), self.gpu_backend_seg, height=SEG_ROW)
         lay.addWidget(self.gpu_backend_row)
         self.gpu_card = card_
         cl.addWidget(card_)

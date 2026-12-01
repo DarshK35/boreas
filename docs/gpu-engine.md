@@ -212,7 +212,8 @@ At daemon startup, stderr reports `BOREAS_GPU_BACKEND=ebpf is retired; using car
 This alias does not install or start cardwire.
 
 The installer removes old managed helper files and their license notice.
-An administrator's `/etc/boreas/boreas-gpu-engine` is left in place but is no longer used.
+An administrator's `/etc/boreas/boreas-gpu-engine` and the copies an older installer kept in
+`/etc/boreas/preserved-gpu-engines/` are left in place but are no longer used.
 `BOREAS_GPU_ENGINE=none` is ignored. Releases still carry retirement placeholders named
 `boreas-gpu-engine` and `boreas-gpu-engine.sha256` so older updaters can offer the release.
 They are not a working helper and the new installer does not download them.

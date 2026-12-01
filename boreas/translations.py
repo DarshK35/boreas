@@ -368,8 +368,6 @@ _T = {
         "dGPU قيد الاستخدام، سيُطبَّق عند الإقلاع التالي", "dGPU utilisé, sera appliqué au prochain démarrage",
         "dGPU em uso, será aplicado na próxima inicialização", "dGPU занят, применится при следующей загрузке",
         "dGPU in Benutzung, wird beim nächsten Start angewendet", "dGPU 使用中、次回起動時に適用されます"),
-    "Experimental": ("Deneysel", "实验性", "प्रयोगात्मक", "Experimental", "تجريبي",
-                     "Expérimental", "Experimental", "Экспериментально", "Experimentell", "実験的"),
     "GPU engine": ("GPU motoru", "GPU 引擎", "GPU इंजन", "Motor GPU", "محرك GPU",
                    "Moteur GPU", "Motor GPU", "Движок GPU", "GPU-Engine", "GPU エンジン"),
     "Firmware": ("Firmware", "固件", "फ़र्मवेयर", "Firmware", "البرنامج الثابت",

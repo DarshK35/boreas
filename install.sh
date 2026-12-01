@@ -73,6 +73,10 @@ if [ -z "$(printf %s "$D" | tr -d /)" ]; then
     if [ -e /etc/boreas/boreas-gpu-engine ] || [ -L /etc/boreas/boreas-gpu-engine ]; then
         echo "/etc/boreas/boreas-gpu-engine is no longer used; the file was kept."
     fi
+    # Copies of a changed helper that an older installer kept aside for the admin
+    if [ -d /etc/boreas/preserved-gpu-engines ]; then
+        echo "/etc/boreas/preserved-gpu-engines is no longer used; the folder was kept."
+    fi
 fi
 
 [ "$1" = "--files-only" ] && exit 0

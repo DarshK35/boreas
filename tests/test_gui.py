@@ -1438,7 +1438,7 @@ class TestGpuBackendSelection(CardwireIsolation):
 
     def test_labels_and_tooltips_are_localized(self):
         self.assertEqual([b.text() for b in self.w.gpu_backend_seg.buttons()], ["Firmware", "cardwire"])
-        self.assertEqual(self.w.gpu_backend_row.layout().itemAt(0).widget().text(), "GPU motoru · Deneysel")
+        self.assertEqual(self.w.gpu_backend_row.layout().itemAt(0).widget().text(), "GPU motoru")
         self.assertEqual(self.buttons["firmware"].toolTip(),
                          "Laptop firmware'i üzerinden Eco; yeniden başlatma gerekir")
         self.assertEqual(self.buttons["cardwire"].toolTip(),

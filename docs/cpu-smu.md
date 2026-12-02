@@ -44,6 +44,21 @@ with DKMS for every installed kernel that has its headers, and loads it at boot
 Otherwise, and after any SMU error, the target keeps working through power-feedback. The service
 log says which one is in use and why (`cpu target: SMU ceiling unavailable (...)`).
 
+### Secure Boot
+
+With Secure Boot on, the kernel loads `boreas_smu` only if it is signed with a key enrolled in MOK.
+The installer says so before it builds the module. It never creates or enrolls keys itself.
+
+- Some distributions sign DKMS modules on their own. They may ask you to enroll the key with
+  `mokutil` and confirm it at the next boot. The installer keeps the module in the boot list, so
+  after that reboot it loads by itself.
+- On Fedora, akmods can build and sign the module instead of DKMS.
+- A `boreas_smu` that another package installed (for example akmods) is used as it is. The installer
+  does not remove or rebuild it. It only unloads it when you switch the ceiling off.
+
+If the module does not load, Boreas keeps the software target. `journalctl -k -g boreas_smu`
+shows why.
+
 ## Supported CPU families
 
 In plain names, Boreas recognises these families by itself:
@@ -54,7 +69,8 @@ In plain names, Boreas recognises these families by itself:
 - Ryzen AI 300 and AI Max
 
 Desktop Ryzen 3000 and 5000 without graphics are not supported. The module refuses to
-load on any other CPU, and on a BIOS that does not offer the lock (`\_SB.AM00`).
+load on any other CPU, and on a BIOS that does not offer the lock (`\_SB.AM00`), except on
+Renoir / Lucienne / Cezanne (see below).
 
 Detection uses `cpu family` and `model` from `/proc/cpuinfo` (in the module: `boot_cpu_data`),
 exact pairs only. The values were taken from four sources and cross-checked: G-Helper
@@ -249,7 +265,7 @@ Hence the module's two rules:
    touches the `0xB8/0xBC` or `0xA0/0xA4` windows itself.
 2. It holds the BIOS's `\_SB.AM00` (`acpi_acquire_mutex`, 500 ms) for every message, so the BIOS and
    Boreas never write the mailbox at the same time. A BIOS without that mutex does not get the
-   module at all.
+   module, except on Renoir / Lucienne / Cezanne (below).
 
 ### Which ASUS BIOSes carry the lock
 
@@ -267,9 +283,21 @@ the BIOS versions of these dumps are unknown. Finding the lock is not a hardware
 
 `AM00` is absent on ROG Strix G513RM (Rembrandt), ROG Strix G513QY and TUF A17 FA706QR
 (Cezanne), TUF A17 FA706IHRB (Renoir), TUF FX505DU and Zephyrus GA502DU (Picasso), and
-Zenbook Flip Q508UG (Lucienne). The module does not load on those BIOSes, so power-feedback
-remains in use. These older BIOSes access the same MP1 addresses under differently named mutexes
-such as `NAPM` and `TMUT`.
+Zenbook Flip Q508UG (Lucienne). These older BIOSes have differently named mutexes such as `NAPM`
+and `TMUT`.
+
+The tables of a TUF A15 FA506QM (Cezanne, Ryzen 9 5900HX), sent in issue #10 on 2026-11-30, were
+read the same way. They have no `AM00`. Their AMD table (`SSDT1`, OEM table id `AmdTable`) holds the
+MP1 command, response and first argument addresses (`0x03B10528`, `0x03B10564`, `0x03B10998`) as
+`BankField`s over the ECAM page `AGRB`, and **no method in that table acquires any mutex**. `NAPM` is in
+the DSDT and guards one write through the `0xB8/0xBC` window to an IOHC register, not the mailbox.
+On this BIOS there is no lock to share, so for the Renoir / Lucienne / Cezanne group the module loads
+without `\_SB.AM00` and uses its local lock only, as RyzenAdj and ryzen_smu do. On 2026-12-01 the
+module ran on that laptop (BIOS FA506QM.316, SMU 64.44.0, kernel 7.3.6, built with akmods): with an
+85 °C target, Tctl stayed at 85.0 °C for 90 s of full load, 0 of 173 samples above 86 °C. The remaining risk is
+the one the lock removes elsewhere: a BIOS mailbox message at the same moment as Boreas's. Boreas
+writes only when a mode or its target changes. The other families without `AM00` (Picasso, Rembrandt)
+still do not get the module, because their mailbox access has not been decoded.
 
 The BIOS method using `AM00` is `A018` on Dragon Range and has other names on other families
 (for example `A127`). The module checks only the mutex name; the order of operations in those

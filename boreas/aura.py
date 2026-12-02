@@ -14,6 +14,12 @@ Besides the effects the keyboard runs by itself there are two kinds Boreas drive
   zones    a static color for each of the four keyboard zones (zone byte 1-4)
   heatmap, gpu, battery    one static color that follows the machine; the service rewrites it
                            when it changes, without "apply", so nothing is stored in the keyboard
+
+TUF laptops have no Aura USB device: their keyboard is lit through the firmware, and the kernel's
+asus-wmi driver offers it as asus::kbd_backlight/kbd_rgb_mode. One line is written there,
+"cmd mode red green blue speed" (cmd 1 = the keyboard keeps it, 0 = it does not; speed 0-2), see
+Documentation/ABI/testing/sysfs-platform-asus-wmi. The effect numbers are the same as over USB.
+That path has one color and no zones, and it is used only when no Aura USB device is found.
 """
 
 from __future__ import annotations
@@ -39,6 +45,10 @@ MODES = {"static": 0, "breathe": 1, "cycle": 2, "rainbow": 3, "star": 4, "rain":
 KINDS = {0x02: "zones", 0x03: "perkey", 0x04: "single", 0x00: "single"}
 PER_KEY_MODES = ("star", "rain", "highlight", "laser", "ripple", "comet", "flash")
 SPEEDS = {"slow": 0xE1, "normal": 0xEB, "fast": 0xF5}
+# the firmware path of TUF laptops (asus-wmi), and its speed numbers
+TUF_RGB = hw.KBD_LED + "/kbd_rgb_mode"
+TUF = "tuf"
+TUF_SPEEDS = {"slow": 0, "normal": 1, "fast": 2}
 ZONES = "zones"
 ZONE_COUNT = 4
 FOLLOW_MODES = ("heatmap", "gpu", "battery")
@@ -81,6 +91,20 @@ def find_device() -> str | None:
                     if has is None and fallback is None:
                         fallback = "/dev/" + os.path.basename(d)
     return fallback
+
+
+def tuf_available() -> bool:
+    return hw.exists(TUF_RGB)
+
+
+def available() -> bool:
+    """A keyboard Boreas can color: an Aura USB device, or the firmware path of a TUF laptop."""
+    return find_device() is not None or tuf_available()
+
+
+def tuf_line(mode: str, color: tuple[int, int, int], speed: str = "normal", keep: bool = True) -> str:
+    r, g, b = color
+    return f"{1 if keep else 0} {MODES[mode]} {r} {g} {b} {TUF_SPEEDS[speed]}"
 
 
 def message(mode: str, color: tuple[int, int, int], color2: tuple[int, int, int] | None = None,
@@ -132,6 +156,8 @@ def kind_of(answer: bytes) -> str | None:
 def modes_for(kind: str | None) -> list[str]:
     """The effects offered on a keyboard of this kind, in menu order: what asusctl's aura_support.ron
     lists for most models of that kind. An unknown keyboard gets the common five."""
+    if kind == TUF:
+        return ["static", "breathe", "cycle", "strobe", *FOLLOW_MODES]
     out = ["static"]
     if kind == "zones":
         out.append(ZONES)
@@ -187,6 +213,11 @@ def _write(packets) -> None:
 
 
 def apply(mode: str, color: tuple[int, int, int], color2=None, speed: str = "normal") -> None:
+    if find_device() is None and tuf_available():
+        if mode not in modes_for(TUF):
+            raise ValueError(f"this keyboard has no {mode} effect")
+        hw.write(TUF_RGB, tuf_line(mode, color, speed))
+        return
     _write((message(mode, color, color2, speed), MSG_SET, MSG_APPLY))
 
 
@@ -194,9 +225,14 @@ def apply_zones(colors) -> None:
     """A static color for each keyboard zone, left to right."""
     if len(colors) != ZONE_COUNT:
         raise ValueError(f"{ZONE_COUNT} zone colors expected, got {len(colors)}")
+    if find_device() is None and tuf_available():
+        raise ValueError("this keyboard has no zones")
     _write((*(message("static", tuple(c), zone=i + 1) for i, c in enumerate(colors)), MSG_SET, MSG_APPLY))
 
 
 def show(color: tuple[int, int, int]) -> None:
     """A static color that is not stored in the keyboard: the follow modes rewrite it as it changes."""
+    if find_device() is None and tuf_available():
+        hw.write(TUF_RGB, tuf_line("static", color, keep=False))
+        return
     _write((message("static", color), MSG_SET))

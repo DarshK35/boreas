@@ -3,6 +3,13 @@
 Boreas shows these notes from the **Release notes** link when a new version is available.
 Newest version first.
 
+## Unreleased
+
+- **Keyboard color on TUF laptops.** TUF models have no Aura USB device, so Boreas now lights the keyboard through the firmware. Static, breathe, cycle and strobe work with one color, and so do the colors that follow the CPU temperature, GPU mode or battery. Tested on a TUF A15 FA506QM
+- **The CPU temperature ceiling on Ryzen 4000 and 5000 mobile without the BIOS lock.** On Renoir, Lucienne and Cezanne the module now loads without `\_SB.AM00`, because this BIOS writes the SMU mailbox without any lock. On a TUF A15 FA506QM (Ryzen 9 5900HX) it held 85 °C for 90 s under full load, with no sample above 86 °C
+- **The installer no longer hangs on the CPU temperature module.** DKMS can no longer wait for input that the installer hid, so with Secure Boot on the install goes on and says why the module may not load. Each kernel's build is announced. A `boreas_smu` that another package installed, for example with akmods on Fedora, is left in place instead of being unloaded. When Secure Boot rejects its key, the module stays in the boot list, so it loads after you enroll the key and reboot
+- **No empty Built-in display card.** On GNOME, on a panel without overdrive, the card showed only its title. It is now hidden when it has nothing to show
+
 ## 0.1.13
 
 - **eBPF GPU switching now goes through cardwire.** The built-in eBPF engine is gone. For Eco without a reboot, install [cardwire](https://github.com/OpenGamingCollective/cardwire) and pick it in the GPU engine row, or run `boreasctl gpu-backend cardwire`. Bazzite already ships it. If its service is stopped, Boreas asks before it starts it. With cardwire, Eco is Integrated, Standard is Hybrid, and Smart lets cardwire decide which apps may use the dGPU. Optimized is not offered there. cardwire works on Wayland only. Boreas's cardwire backend is tested with cardwire 0.12.3 on one ROG Strix G713PV. Radeon dGPUs are untested with it. The GPU engine row no longer says Experimental

@@ -159,7 +159,10 @@ class Controller:
             reason = "this CPU is not in the supported list"
         else:
             reason = f"the boreas_smu module is not loaded ({ryzen.DEVICE} missing)"
-        return f"SMU temperature ceiling enabled ({ryzen.OPT_IN_FILE}) but not usable: {reason}; using power-feedback"
+        # power-feedback needs the firmware's power limits: without them there is no target at all
+        fallback = ("using power-feedback" if self.attributes()
+                    else "this device offers no power limits either, so there is no CPU temperature target")
+        return f"SMU temperature ceiling enabled ({ryzen.OPT_IN_FILE}) but not usable: {reason}; {fallback}"
 
     @staticmethod
     def attributes() -> dict:

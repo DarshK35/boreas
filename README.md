@@ -51,7 +51,7 @@ Full requirements, languages and fonts are in [docs/install.md](docs/install.md)
 - A CPU temperature target of 75-95 °C for each mode, on supported laptops. On supported AMD Ryzen the CPU holds it itself (SMU).
 - Automatic mode change on battery or AC.
 - GPU modes: Eco, Standard, Optimized and Ultimate. Smart with cardwire.
-- Aura keyboard effects and brightness.
+- Aura keyboard effects and brightness. One keyboard color on TUF models without Aura.
 - A keyboard color that follows the CPU temperature, the GPU mode or the battery.
 - Battery charge limit.
 - Refresh rate and panel overdrive. Refresh rate control needs KDE.
@@ -64,7 +64,7 @@ The full table and the list of what is not done yet are in [docs/features.md](do
 | Model | Distribution, kernel | Status |
 |---|---|---|
 | ROG Strix G713PV | CachyOS, kernel 7.3 (asus-armoury) | developed and tested here |
-| TUF Gaming A15 FA506QM | Fedora 45, kernel 7.3 (asus-nb-wmi) | tested by a user ([#10](https://github.com/Yusuf-Yonturk/boreas/issues/10)): modes, Eco after a reboot. This model has no power limits, custom fan curves or MUX |
+| TUF Gaming A15 FA506QM | Fedora 45, kernel 7.3 (asus-nb-wmi) | tested by a user ([#10](https://github.com/Yusuf-Yonturk/boreas/issues/10)): modes, keyboard color, Eco after a reboot, CPU temperature ceiling (SMU). This model has no power limits, custom fan curves or MUX |
 
 Boreas uses standard kernel interfaces, not code written for one model. It hides controls your laptop does not have.
 
@@ -122,7 +122,7 @@ Do not run another power tuning service at the same time.
 
 On supported AMD Ryzen laptops the CPU's own controller (SMU) can hold the ceiling itself. This uses Boreas's own `boreas_smu` kernel module.
 The module is on by default and still new. It needs `dkms` and your kernel headers.
-It loads only if your BIOS offers the `\_SB.AM00` lock. The check below tells you.
+It needs the `\_SB.AM00` lock in your BIOS, except on Ryzen 4000 and 5000 mobile. The check below tells you.
 If the module is missing or fails, Boreas uses the software target.
 In games, a low ceiling in a quiet mode can cost a lot of clock speed. See [docs/cpu-smu.md](docs/cpu-smu.md).
 To turn the module off, run `sudo BOREAS_SMU=0 ./install.sh`. The choice stays across updates.

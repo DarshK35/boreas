@@ -45,6 +45,13 @@ AURA_LABELS = {**dict(AURA_MODES), "zones": "Zones", "star": "Star", "rain": "Ra
 AURA_ZONES = ("zones", "Zones")
 AURA_ZONE_COUNT = 4
 AURA_TWO_COLORS = ("breathe",)  # the effects that use the second color
+
+
+def aura_two_colors(mode, status) -> bool:
+    """Whether the effect takes a second color. The firmware path of a TUF keyboard takes one, also for breathe."""
+    return mode in AURA_TWO_COLORS and not (status or {}).get("aura_one_color")
+
+
 AURA_NO_COLOR = ("zones", "heatmap", "gpu", "battery")  # the color comes from the zones or from the machine
 AURA_SPEEDS = [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")]
 
@@ -318,11 +325,13 @@ class MainWindow(QWidget):
         self.screen_group = self.screen_seg.group
         self.screen_row = row(_("Refresh rate"), self.screen_seg, height=SEG_ROW)
         lay.addWidget(self.screen_row)
-        lay.addWidget(hline())
+        self.screen_div = hline()
+        lay.addWidget(self.screen_div)
         self.overdrive = Switch()
         self.overdrive.clicked.connect(self.set_overdrive)
         self.overdrive_row = row(_("Panel overdrive"), self.overdrive, height=56)
         lay.addWidget(self.overdrive_row)
+        self.screen_card = card_
         cl.addWidget(card_)
 
         # Keyboard
@@ -861,6 +870,7 @@ class MainWindow(QWidget):
 
         od = s["attrs"].get("panel_overdrive")
         self.overdrive_row.setVisible(od is not None)
+        self._fit_screen_card()
         if od:
             self.overdrive.setChecked(bool(od["current"]))
 
@@ -979,6 +989,7 @@ class MainWindow(QWidget):
         for k, label in items:
             self.screen_seg.add(k, label)
         self.screen_row.setVisible(bool(items))  # the row is hidden without kscreen-doctor
+        self._fit_screen_card()
         first = rates and not self.screen_rates
         self.screen_rates = rates
         if info:
@@ -1075,6 +1086,12 @@ class MainWindow(QWidget):
             flags["start_cardwired"] = True
         self.action("set_gpu_backend", hold=("gpu_backend", backend), backend=backend, **flags)
 
+    def _fit_screen_card(self):
+        # Without kscreen-doctor (GNOME) and without panel overdrive the card would be empty.
+        rows = [not self.screen_row.isHidden(), not self.overdrive_row.isHidden()]
+        self.screen_div.setVisible(all(rows))
+        self.screen_card.setVisible(any(rows))
+
     def set_overdrive(self):
         self.action("set_overdrive", value=1 if self.overdrive.isChecked() else 0)
 
@@ -1091,7 +1108,7 @@ class MainWindow(QWidget):
         """Only the color controls the chosen effect uses are on screen."""
         mode = self.aura_mode.currentData()
         self.aura_color.setVisible(mode not in AURA_NO_COLOR)
-        self.aura_color2.setVisible(mode in AURA_TWO_COLORS)
+        self.aura_color2.setVisible(aura_two_colors(mode, self.status))
         self.aura_zone_row.setVisible(mode == AURA_ZONES[0])
         self.aura_zone_line.setVisible(mode == AURA_ZONES[0])
 
@@ -1134,7 +1151,7 @@ class MainWindow(QWidget):
     def set_aura(self):
         self._show_color2()
         mode = self.aura_mode.currentData()
-        two = self.color2 if mode in AURA_TWO_COLORS else None
+        two = self.color2 if aura_two_colors(mode, self.status) else None
         self.action("set_aura", mode=mode,
                     color=[self.color.red(), self.color.green(), self.color.blue()],
                     color2=[two.red(), two.green(), two.blue()] if two else None,

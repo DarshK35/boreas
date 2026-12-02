@@ -19,6 +19,7 @@ The last column shows what Boreas uses on Linux for each feature.
 | Panel overdrive | ✓ | `panel_overdrive` |
 | Keyboard Aura effects | ✓ (see notes) | hidraw, report 0x5D (output report) |
 | Keyboard color that follows the CPU temperature, GPU mode or battery | ✓ | hidraw, written by the service |
+| Keyboard color on TUF models without an Aura USB device | ✓ (one color, no zones) | `asus::kbd_backlight/kbd_rgb_mode` |
 | Keyboard brightness | ✓ | `asus::kbd_backlight` |
 | Charge limit | ✓ | `charge_control_end_threshold` |
 | Fn+F5 | ✓ | the service watches `platform_profile` and re-applies the mode's settings |
@@ -40,7 +41,8 @@ It sets the CPU frequency governor.
 The desktop power menu did this before Boreas masked power-profiles-daemon.
 
 **The CPU's own temperature ceiling.** It is on by default.
-It needs `\_SB.AM00` in the BIOS.
+It needs `\_SB.AM00` in the BIOS, except on Renoir, Lucienne and Cezanne (Ryzen 4000 and 5000 mobile).
+There the BIOS writes the SMU mailbox without a lock, so the module uses its own lock only.
 
 **GPU modes.** Eco, Standard, Optimized and Ultimate. cardwire adds Smart.
 
@@ -56,6 +58,9 @@ It needs `\_SB.AM00` in the BIOS.
 - Rainbow: all keyboards except single-zone ones.
 - Per-key keyboards also get Star, Rain, Highlight, Laser, Ripple, Comet and Flash.
 - Four-zone keyboards: a color for each zone.
+
+**Keyboard color on TUF models.** Without an Aura USB device, Boreas uses the firmware path.
+It offers static, breathe, cycle and strobe with one color, and the colors that follow the machine.
 
 ## Not yet
 

@@ -51,7 +51,7 @@ Tüm gereksinimler, diller ve yazı tipleri [docs/install.md](docs/install.md) d
 - Desteklenen dizüstülerde her mod için 75-95 °C arası CPU sıcaklık hedefi. Desteklenen AMD Ryzen'de bunu CPU kendisi tutar (SMU).
 - Pilde ya da prizde modun kendiliğinden değişmesi.
 - GPU modları: Eco, Standart, Optimized ve Ultimate. cardwire ile Smart.
-- Aura klavye efektleri ve parlaklığı.
+- Aura klavye efektleri ve parlaklığı. Aura'sı olmayan TUF modellerinde tek renk klavye ışığı.
 - CPU sıcaklığını, GPU modunu ya da pili izleyen klavye rengi.
 - Pil şarj limiti.
 - Yenileme hızı ve panel overdrive. Yenileme hızı için KDE gerekir.
@@ -64,7 +64,7 @@ Tam tablo ve henüz olmayanların listesi [docs/features.md](docs/features.md) d
 | Model | Dağıtım, çekirdek | Durum |
 |---|---|---|
 | ROG Strix G713PV | CachyOS, çekirdek 7.3 (asus-armoury) | burada geliştirildi ve denendi |
-| TUF Gaming A15 FA506QM | Fedora 45, çekirdek 7.3 (asus-nb-wmi) | bir kullanıcı denedi ([#10](https://github.com/Yusuf-Yonturk/boreas/issues/10)): modlar, yeniden başlatmadan sonra Eco. Bu modelde güç limitleri, özel fan eğrileri ve MUX yok |
+| TUF Gaming A15 FA506QM | Fedora 45, çekirdek 7.3 (asus-nb-wmi) | bir kullanıcı denedi ([#10](https://github.com/Yusuf-Yonturk/boreas/issues/10)): modlar, klavye rengi, yeniden başlatmadan sonra Eco, CPU sıcaklık tavanı (SMU). Bu modelde güç limitleri, özel fan eğrileri ve MUX yok |
 
 Boreas tek bir model için yazılmış kod değil, çekirdeğin standart arayüzlerini kullanır. Dizüstünüzde olmayan ayarları gizler.
 
@@ -122,7 +122,7 @@ Aynı anda başka bir güç ayarlama servisi çalıştırmayın.
 
 Desteklenen AMD Ryzen dizüstülerinde tavanı CPU'nun kendi denetleyicisi (SMU) tutabilir. Bunun için Boreas'ın kendi `boreas_smu` çekirdek modülü kullanılır.
 Modül varsayılan olarak açıktır ve henüz yenidir. `dkms` ve çekirdeğinizin başlık dosyaları gerekir.
-Modül yalnız BIOS'unuz `\_SB.AM00` kilidini sunuyorsa yüklenir. Aşağıdaki kontrol bunu gösterir.
+BIOS'ta `\_SB.AM00` kilidi gerekir; Ryzen 4000 ve 5000 mobil işlemciler bunun dışındadır. Aşağıdaki kontrol bunu gösterir.
 Modül yoksa ya da hata verirse Boreas yazılımsal hedefi kullanır.
 Oyunda, sessiz bir modda düşük bir tavan işlemci hızını epey düşürebilir. Bkz. [docs/cpu-smu.md](docs/cpu-smu.md).
 Modülü kapatmak için `sudo BOREAS_SMU=0 ./install.sh` çalıştırın. Bu seçim güncellemelerden sonra da kalır.

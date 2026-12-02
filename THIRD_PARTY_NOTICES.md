@@ -38,8 +38,8 @@ others are RyzenAdj, PawnIO.Modules and ryzen_smu (below). The table holds which
 families have a temperature command, its number (`SetThm`) and the MP1 mailbox
 addresses (`GetMp1Addrs`); the order in which `boreas_smu_xfer()` uses the mailbox,
 and its 200 ms idle wait, follow `MailboxRaw`. How Boreas uses them is its own: it
-goes through the kernel's locked SMN path, holds the BIOS's own lock (`\_SB.AM00`)
-for every message, re-applies the ceiling on a schedule measured on a G713PV (on
+goes through the kernel's locked SMN path, holds the BIOS's own lock (`\_SB.AM00`, where the BIOS
+has one) for every message, re-applies the ceiling on a schedule measured on a G713PV (on
 Dragon Range, Raphael and Granite Ridge / Fire Range G-Helper re-applies once, 5
 seconds after it applies a mode's power limits, `app/Mode/ModeControl.cs`,
 `IsReapplyRyzenRequired`), and falls back to the power limits on any fault. The

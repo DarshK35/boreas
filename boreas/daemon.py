@@ -659,6 +659,9 @@ class Daemon:
         if self.aura_probed is None and aura.find_device() is not None:
             self.aura_probed = aura.probe() or ""
             log(f"keyboard: {self.aura_probed or 'kind unknown'}")
+        elif self.aura_probed is None and aura.tuf_available():
+            self.aura_probed = aura.TUF
+            log("keyboard: tuf (firmware path)")
         return self.aura_probed or None
 
     def apply_aura(self, a: dict) -> None:
@@ -863,8 +866,9 @@ class Daemon:
             "gpu_target": c["gpu_target"],
             "kbd": {"brightness": kb, "max": kb_max},
             "aura": c["aura"],
-            "aura_device": aura.find_device() is not None,
+            "aura_device": aura.available(),
             "aura_modes": aura.modes_for(self.aura_kind()),
+            "aura_one_color": self.aura_kind() == aura.TUF,
             "attrs": attrs,
             "custom_power": self.custom_power,
             "cpu_boost_supported": hw.cpu_boost_supported(),

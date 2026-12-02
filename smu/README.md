@@ -3,7 +3,9 @@
 Single-purpose GPL-2.0-only x86_64 kernel module for the AMD Ryzen SMU MP1
 temperature ceiling. Only explicitly supported AMD family/model pairs are
 accepted. Every SMN access uses the kernel AMD API, node 0, under the BIOS
-`\_SB.AM00` ACPI mutex and a local mutex. Without that ACPI mutex, loading fails.
+`\_SB.AM00` ACPI mutex and a local mutex. Without that ACPI mutex, loading fails,
+except on Renoir/Lucienne/Cezanne, whose BIOS writes the mailbox without any
+lock: there the module uses the local mutex only.
 Acquiring it has a 500 ms timeout; each mailbox poll has a 200 ms timeout.
 Initialization logs the initial response and queries the SMU version. Unloading
 only deregisters the device and does not change the ceiling.

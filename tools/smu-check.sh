@@ -39,6 +39,8 @@ FAMILIES[(0x19, 0x61)] = DRAGON
 FAMILIES[(0x1A, 0x44)] = FIRE
 FAMILIES.update({(0x1A, m): STRIX for m in (0x20, 0x24, 0x60, 0x68, 0x70)})
 VERIFIED = {DRAGON}
+# families whose BIOS writes the MP1 mailbox without any lock: the module loads there without AM00
+NO_BIOS_LOCK = {RENOIR}
 
 info = {}
 for line in open("/proc/cpuinfo"):
@@ -93,6 +95,10 @@ if not amd or not family:
                "(power-feedback).")
 elif not readable:
     verdict = "Unknown: the ACPI tables could not be read. Run it again with sudo."
+elif not mutex and family in NO_BIOS_LOCK:
+    verdict = ("Likely yes: no AM00 lock, but this family's BIOS writes the SMU mailbox without any "
+               "lock, so the module loads with its own lock only (as RyzenAdj does). This has not "
+               "been measured with Boreas yet, so a report from tools/smu-report.sh is welcome.")
 elif not mutex:
     verdict = ("No: the BIOS has no AM00 lock, so the module refuses to load. Boreas keeps its "
                "software target (power-feedback).")

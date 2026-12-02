@@ -44,6 +44,21 @@ with DKMS for every installed kernel that has its headers, and loads it at boot
 Otherwise, and after any SMU error, the target keeps working through power-feedback. The service
 log says which one is in use and why (`cpu target: SMU ceiling unavailable (...)`).
 
+### Secure Boot
+
+With Secure Boot on, the kernel loads `boreas_smu` only if it is signed with a key enrolled in MOK.
+The installer says so before it builds the module. It never creates or enrolls keys itself.
+
+- Some distributions sign DKMS modules on their own. They may ask you to enroll the key with
+  `mokutil` and confirm it at the next boot. The installer keeps the module in the boot list, so
+  after that reboot it loads by itself.
+- On Fedora, akmods can build and sign the module instead of DKMS.
+- A `boreas_smu` that another package installed (for example akmods) is used as it is. The installer
+  does not remove or rebuild it. It only unloads it when you switch the ceiling off.
+
+If the module does not load, Boreas keeps the software target. `journalctl -k -g boreas_smu`
+shows why.
+
 ## Supported CPU families
 
 In plain names, Boreas recognises these families by itself:

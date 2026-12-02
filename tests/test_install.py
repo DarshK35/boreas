@@ -196,7 +196,8 @@ class SmuInstallChoiceTests(unittest.TestCase):
 
     def test_refused_module_is_not_loaded_at_boot(self):
         script = (REPO / 'install.sh').read_text()
-        refused = script[script.index('if modprobe boreas_smu'):script.index('Warning: boreas_smu did not load')]
+        refused = script[script.index('if smu_modprobe_error=$(modprobe boreas_smu 2>&1 >/dev/null); then'):
+                         script.index('\nelse\n    smu_off')]
         self.assertIn('rm -f /etc/modules-load.d/boreas-smu.conf', refused)
 
     def test_missing_dkms_warning_explains_how_to_switch_off(self):
@@ -278,14 +279,14 @@ class LiveInstallTests(InstallTestCase):
         self.live = Path(self.tmp.name) / 'live'
         source = Path(self.tmp.name) / 'source'
         source.mkdir()
-        for folder in ('boreas', 'data'):
+        for folder in ('boreas', 'data', 'smu'):
             shutil.copytree(REPO / folder, source / folder, ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copy(REPO / 'THIRD_PARTY_NOTICES.md', source)
         # Both the source-side adopt and the installed enable stay inside this fixture.
         (source / 'data/boreas-setup').write_text(
             '#!/bin/sh\nprintf "setup %s\\n" "$*" >> "$CALL_LOG"\n')
         text = (REPO / 'install.sh').read_text()
-        text = re.sub(r'(?<!\$D)/(usr|etc)/', lambda m: str(self.live) + m.group(), text)
+        text = re.sub(r'(?<!\$D)/(usr|etc|sys)/', lambda m: str(self.live) + m.group(), text)
         text = text.replace('$D/usr/', '$TEST_ROOT/usr/')
         text = text.replace('D="${DESTDIR:-}"\n', 'D="${DESTDIR:-}"\n'
                             'TEST_ROOT="${D:-' + str(self.live) + '}"\n'
@@ -294,16 +295,27 @@ class LiveInstallTests(InstallTestCase):
         self.script.write_text(text)
         commands = Path(self.tmp.name) / 'bin'
         commands.mkdir()
+        self.commands = commands
         self.log = Path(self.tmp.name) / 'calls'
         for name, body in (
                 ('id', 'echo "${TEST_UID:-0}"\n'),
                 ('python3', 'exit 0\n'),
-                ('modprobe', 'exit 0\n'),
-                ('dkms', 'exit 0\n'),
+                ('modprobe', 'echo "modprobe $*" >> "$CALL_LOG"\n'
+                             'if [ "$1" = boreas_smu ]; then\n'
+                             '    printf "%s" "${TEST_MODPROBE_STDERR:-}" >&2\n'
+                             '    printf "%s" "${TEST_MODPROBE_STDOUT:-}"\n'
+                             'fi\n'
+                             'exit "${TEST_MODPROBE_STATUS:-0}"\n'),
+                ('modinfo', 'echo "modinfo $*" >> "$CALL_LOG"\n'
+                            'if [ -n "${TEST_MODULE_PATH:-}" ]; then\n'
+                            '    printf "%s\\n" "$TEST_MODULE_PATH"\n'
+                            'else exit 1; fi\n'),
+                ('dkms', 'echo "dkms $*" >> "$CALL_LOG"\n'
+                         'if [ "$1" = status ]; then printf "%s" "${TEST_DKMS_STATUS:-}"; fi\n'),
+                ('mokutil', 'echo "mokutil $*" >> "$CALL_LOG"\n'
+                            'printf "%s\\n" "${TEST_SB_STATE:-SecureBoot disabled}"\n'),
                 ('systemctl', 'echo "systemctl $*" >> "$CALL_LOG"\n')):
-            command = commands / name
-            command.write_text('#!/bin/sh\n' + body)
-            command.chmod(0o755)
+            self.fake(name, body)
         self.live_env = self.env(DESTDIR='', PATH=f"{commands}:{os.environ['PATH']}",
                                  CALL_LOG=str(self.log), BOREAS_LANG='en', BOREAS_PACKAGED='')
 
@@ -317,9 +329,563 @@ class LiveInstallTests(InstallTestCase):
             path.write_text('old file\n')
         return stale, admin
 
-    def run_live(self, *args, **env):
-        return subprocess.run(['/bin/sh', str(self.script), *args],
-                              env={**self.live_env, **env}, capture_output=True, text=True)
+    def fake(self, name, body):
+        command = self.commands / name
+        command.write_text('#!/bin/sh\n' + body)
+        command.chmod(0o755)
+
+    def run_live(self, *args, script=None, stdin=None, **env):
+        return subprocess.run(['/bin/sh', str(script or self.script), *args],
+                              env={**self.live_env, **env}, stdin=stdin,
+                              capture_output=True, text=True, timeout=30)
+
+    def run_with_open_stdin(self, **env):
+        # Keep the writer open without sending input: an inherited read would block.
+        reader, writer = os.pipe()
+        try:
+            with os.fdopen(reader) as stdin:
+                return self.run_live(stdin=stdin, **env)
+        finally:
+            os.close(writer)
+
+    def enable_smu(self):
+        choice = self.live / 'etc/boreas/smu'
+        choice.parent.mkdir(parents=True)
+        choice.touch()
+        self.modules_load = self.live / 'etc/modules-load.d/boreas-smu.conf'
+        self.modules_load.parent.mkdir(parents=True)
+        self.kver = 'test-kernel'
+        (self.live / f'usr/lib/modules/{self.kver}/build').mkdir(parents=True)
+        self.fake('uname', f'echo {self.kver}\n')
+        self.smu_logs = Path(self.tmp.name) / 'smu-logs'
+        self.smu_logs.mkdir()
+        self.live_env['TMPDIR'] = str(self.smu_logs)
+        self.secure_boot_efivar = (self.live / 'sys/firmware/efi/efivars' /
+                                  'SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c')
+
+    def seed_foreign_smu(self, directory='extra/boreas-smu'):
+        module = self.live / f'usr/lib/modules/{self.kver}/{directory}/boreas_smu.ko.xz'
+        module.parent.mkdir(parents=True)
+        module.write_text('package module\n')
+        source = self.live / 'usr/src/boreas-smu-1/package-owned.c'
+        source.parent.mkdir(parents=True)
+        source.write_text('package source\n')
+        self.live_env['TEST_MODULE_PATH'] = str(module)
+        return module, source
+
+    def restricted_path(self, *missing):
+        # Exclude host commands as well as the fake command being removed.
+        for name in ('dirname', 'tr', 'sed', 'rm', 'install', 'cat', 'chmod', 'sh',
+                     'uname', 'mktemp', 'tail', 'ls', 'od', 'awk'):
+            command = self.commands / name
+            if not command.exists():
+                command.symlink_to(shutil.which(name))
+        for name in missing:
+            (self.commands / name).unlink(missing_ok=True)
+        return str(self.commands)
+
+    def uninstall_script(self):
+        text = (REPO / 'uninstall.sh').read_text()
+        text = re.sub(r'/(usr|etc)/', lambda m: str(self.live) + m.group(), text)
+        script = self.script.with_name('uninstall.sh')
+        script.write_text(text)
+        return script
+
+    def test_smu_dkms_reads_eof_and_failure_shows_only_the_last_15_log_lines(self):
+        self.enable_smu()
+        self.live_env.update(TEST_MODULE_PATH='/lib/modules/test/boreas_smu.ko',
+                             TEST_DKMS_STATUS=f'boreas-smu/1, {self.kver}, x86_64: installed\n')
+        self.fake('dkms', '''echo "dkms $*" >> "$CALL_LOG"
+read -r answer
+case "$1" in
+    status) printf '%s' "$TEST_DKMS_STATUS" ;;
+    "$TEST_DKMS_FAIL")
+        i=1
+        while [ "$i" -le 20 ]; do
+            echo "dkms failure line $i" >&2
+            i=$((i + 1))
+        done
+        exit 1 ;;
+esac
+''')
+        for failed in ('add', 'install'):
+            with self.subTest(command=failed):
+                result = self.run_with_open_stdin(TEST_DKMS_FAIL=failed)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                warning = ('Warning: the CPU temperature ceiling module could not be built' if failed == 'add'
+                           else f'Warning: the CPU temperature ceiling module did not build for kernel {self.kver}')
+                self.assertIn(warning, result.stdout)
+                tail = '\n'.join(f'    dkms failure line {i}' for i in range(6, 21))
+                self.assertIn(tail, result.stdout)
+                self.assertLess(result.stdout.index(warning), result.stdout.index(tail))
+                self.assertNotIn('    dkms failure line 5\n', result.stdout)
+                self.assertIn('Installed. UI:', result.stdout)
+                self.assertEqual(list(self.smu_logs.iterdir()), [])
+
+    def test_smu_foreign_module_is_used_without_unloading_or_rebuilding(self):
+        self.enable_smu()
+        module, source = self.seed_foreign_smu()
+        self.fake('modinfo', 'echo "modinfo $*" >> "$CALL_LOG"\n'
+                            'read -r answer\nprintf "%s\\n" "$TEST_MODULE_PATH"\n')
+        self.fake('dkms', 'echo "dkms $*" >> "$CALL_LOG"\nread -r answer\nexit 0\n')
+        result = self.run_with_open_stdin()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text().splitlines()
+        self.assertIn('modinfo -n boreas_smu', calls)
+        status = f'dkms status -m boreas-smu -v 1 -k {self.kver}'
+        self.assertIn(status, calls)
+        self.assertIn('modprobe boreas_smu', calls)
+        self.assertNotIn('modprobe -r boreas_smu', calls)
+        self.assertEqual([c for c in calls if c.startswith('dkms ')], [status])
+        self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+        self.assertIn(f'CPU temperature ceiling: using boreas_smu installed by another package ({module})',
+                      result.stdout)
+        self.assertEqual(module.read_text(), 'package module\n')
+        self.assertEqual(source.read_text(), 'package source\n')
+
+    def test_smu_foreign_module_is_used_when_dkms_is_missing(self):
+        self.enable_smu()
+        module, source = self.seed_foreign_smu()
+        # Without dkms, an existing Boreas source directory would establish ownership.
+        source.unlink()
+        source.parent.rmdir()
+        result = self.run_live(PATH=self.restricted_path('dkms'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'installed by another package ({module})', result.stdout)
+        self.assertNotIn('needs dkms', result.stdout)
+        self.assertNotIn('modprobe -r boreas_smu', self.log.read_text())
+        self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+        self.assertEqual(module.read_text(), 'package module\n')
+        self.assertFalse(source.parent.exists())
+
+    def test_smu_stale_dkms_entries_leave_foreign_module_intact(self):
+        for status in ('boreas-smu/1: added\n',
+                       'boreas-smu/1, test-kernel, x86_64: added\n',
+                       'boreas-smu/1, other-kernel, x86_64: installed\n',
+                       'boreas-smu/1, test-kernel, x86_64: added\n'
+                       'boreas-smu/1, other-kernel, x86_64: installed\n'):
+            with self.subTest(status=status):
+                self.setUp()
+                self.enable_smu()
+                module, source = self.seed_foreign_smu()
+                result = self.run_live(TEST_DKMS_STATUS=status)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = self.log.read_text().splitlines()
+                self.assertNotIn('modprobe -r boreas_smu', calls)
+                self.assertEqual([c for c in calls if c.startswith('dkms ')],
+                                 [f'dkms status -m boreas-smu -v 1 -k {self.kver}'])
+                self.assertIn('modprobe boreas_smu', calls)
+                self.assertIn(f'installed by another package ({module})', result.stdout)
+                self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+                self.assertEqual(module.read_text(), 'package module\n')
+                self.assertEqual(source.read_text(), 'package source\n')
+
+    def test_smu_dkms_path_is_owned_even_when_dkms_is_missing(self):
+        self.enable_smu()
+        module, source = self.seed_foreign_smu(directory='updates/dkms')
+        result = self.run_live(PATH=self.restricted_path('dkms'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('modprobe -r boreas_smu', self.log.read_text().splitlines())
+        self.assertIn('needs dkms', result.stdout)
+        self.assertNotIn('installed by another package', result.stdout)
+        self.assertFalse(source.exists())
+        self.assertEqual(module.read_text(), 'package module\n')
+        self.assertFalse(self.modules_load.exists())
+
+    def test_smu_source_directory_establishes_ownership_without_dkms(self):
+        for directory in ('extra/boreas-smu', 'updates'):
+            with self.subTest(directory=directory):
+                self.setUp()
+                self.enable_smu()
+                module, source = self.seed_foreign_smu(directory=directory)
+                self.modules_load.write_text('boreas_smu\n')
+                result = self.run_live(PATH=self.restricted_path('dkms'))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('modprobe -r boreas_smu', self.log.read_text().splitlines())
+                self.assertNotIn('modprobe boreas_smu', self.log.read_text().splitlines())
+                self.assertIn('needs dkms', result.stdout)
+                self.assertNotIn('installed by another package', result.stdout)
+                self.assertFalse(source.parent.exists())
+                self.assertFalse(self.modules_load.exists())
+                self.assertEqual(module.read_text(), 'package module\n')
+
+    def test_smu_dkms_owned_module_is_rebuilt_without_timeout(self):
+        self.enable_smu()
+        _, source = self.seed_foreign_smu()
+        self.fake('timeout', 'echo "timeout $*" >> "$CALL_LOG"\n'
+                             'exit 97\n')
+        result = self.run_live(TEST_DKMS_STATUS=f'boreas-smu/1, {self.kver}, x86_64: installed\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text().splitlines()
+        rebuild = [f'dkms status -m boreas-smu -v 1 -k {self.kver}', 'modprobe -r boreas_smu',
+                   'dkms remove boreas-smu/1 --all', 'dkms add boreas-smu/1',
+                   f'dkms install boreas-smu/1 -k {self.kver}', 'modprobe boreas_smu']
+        indices = [calls.index(c) for c in rebuild]
+        self.assertEqual(indices, sorted(indices))
+        self.assertFalse(any(c.startswith('timeout ') for c in calls), calls)
+        self.assertFalse(source.exists())
+        self.assertEqual((source.parent / 'boreas_smu.c').read_bytes(),
+                         (REPO / 'smu/boreas_smu.c').read_bytes())
+        self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+        self.assertIn('CPU temperature ceiling: on (kernel module boreas_smu)', result.stdout)
+        self.assertNotIn('installed by another package', result.stdout)
+
+    def test_smu_dkms_failure_attempts_every_kernel_and_reports_log_tail(self):
+        self.enable_smu()
+        (self.live / 'usr/lib/modules/z-next-kernel/build').mkdir(parents=True)
+        self.fake('timeout', 'echo "timeout $*" >> "$CALL_LOG"\n'
+                             'exit 97\n')
+        self.fake('dkms', 'echo "dkms $*" >> "$CALL_LOG"\n'
+                          'if [ "$1" = install ]; then\n'
+                          '    echo "build failed for $4" >&2\n'
+                          '    exit "$TEST_BUILD_STATUS"\n'
+                          'fi\n')
+        for code in (1, 124, 137):
+            with self.subTest(exit_code=code):
+                self.log.unlink(missing_ok=True)
+                result = self.run_live(TEST_BUILD_STATUS=str(code))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = self.log.read_text().splitlines()
+                attempts = [c for c in calls if c.startswith('dkms install ')]
+                self.assertEqual(attempts,
+                                 [f'dkms install boreas-smu/1 -k {kv}'
+                                  for kv in (self.kver, 'z-next-kernel')])
+                self.assertFalse(any(c.startswith('timeout ') for c in calls), calls)
+                for kv in (self.kver, 'z-next-kernel'):
+                    self.assertIn(f'Building boreas_smu for kernel {kv} (this can take a few minutes)',
+                                  result.stdout)
+                    self.assertIn(f'module did not build for kernel {kv}', result.stdout)
+                    self.assertIn(f'    build failed for {kv}\n', result.stdout)
+                self.assertNotIn('did not finish in 15 minutes', result.stdout)
+                self.assertNotIn('stopping builds', result.stdout)
+                self.assertNotIn('modprobe boreas_smu', calls)
+                self.assertFalse(self.modules_load.exists())
+                self.assertEqual(list(self.smu_logs.iterdir()), [])
+
+    def test_smu_build_announces_each_kernel_before_failure(self):
+        self.enable_smu()
+        (self.live / 'usr/lib/modules/z-next-kernel/build').mkdir(parents=True)
+        (self.live / 'usr/lib/modules/without-headers').mkdir()
+        output = Path(self.tmp.name) / 'installer-stdout'
+        # dkms checks the installer's already-written output at the moment each build starts.
+        self.fake('dkms', '''echo "dkms $*" >> "$CALL_LOG"
+if [ "$1" = install ]; then
+    case "$(cat "$TEST_INSTALL_STDOUT")" in
+        *"Building boreas_smu for kernel $4 (this can take a few minutes)"*)
+            echo "announcement preceded build for $4" ;;
+        *) echo "announcement missing before build for $4" ;;
+    esac
+    echo "build failed for $4"
+    exit 1
+fi
+''')
+        with output.open('w') as stdout:
+            result = subprocess.run(['/bin/sh', str(self.script)],
+                                    env={**self.live_env, 'PATH': self.restricted_path('timeout'),
+                                         'TEST_INSTALL_STDOUT': str(output)},
+                                    stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = output.read_text()
+        for kv in (self.kver, 'z-next-kernel'):
+            announcement = f'Building boreas_smu for kernel {kv} (this can take a few minutes)'
+            self.assertEqual(text.splitlines().count(announcement), 1)
+            self.assertIn(f'    announcement preceded build for {kv}\n', text)
+            self.assertLess(text.index(announcement), text.index(f'    build failed for {kv}'))
+            self.assertIn(f'dkms install boreas-smu/1 -k {kv}', self.log.read_text().splitlines())
+        self.assertNotIn('Building boreas_smu for kernel without-headers', text)
+        self.assertNotIn('stopping builds', text)
+
+    def test_smu_build_failure_does_not_prevent_later_kernel_success(self):
+        self.enable_smu()
+        (self.live / 'usr/lib/modules/z-next-kernel/build').mkdir(parents=True)
+        self.fake('dkms', 'echo "dkms $*" >> "$CALL_LOG"\n'
+                          f'if [ "$1" = install ] && [ "$4" = {self.kver} ]; then exit 124; fi\n')
+        result = self.run_live()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text().splitlines()
+        self.assertEqual([c for c in calls if c.startswith('dkms install ')],
+                         [f'dkms install boreas-smu/1 -k {kv}' for kv in (self.kver, 'z-next-kernel')])
+        self.assertIn(f'module did not build for kernel {self.kver}', result.stdout)
+        self.assertNotIn('module could not be built', result.stdout)
+        self.assertIn('modprobe boreas_smu', calls)
+        self.assertIn('CPU temperature ceiling: on (kernel module boreas_smu)', result.stdout)
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+
+    def test_smu_fresh_install_works_without_timeout(self):
+        self.enable_smu()
+        result = self.run_live(PATH=self.restricted_path('timeout'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'dkms install boreas-smu/1 -k {self.kver}', self.log.read_text())
+        self.assertIn('CPU temperature ceiling: on (kernel module boreas_smu)', result.stdout)
+        self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+
+    def test_smu_secure_boot_falls_back_to_efivar_without_mokutil(self):
+        self.enable_smu()
+        self.secure_boot_efivar.parent.mkdir(parents=True)
+        self.fake('od', 'echo "od $*" >> "$CALL_LOG"\n'
+                       f'exec {shlex.quote(shutil.which("od"))} "$@"\n')
+        path = self.restricted_path('mokutil')
+        for data, enabled in ((b'\x07\x00\x00\x00\x01', True),
+                              (b'\x01\x00\x00\x00\x00', False),
+                              (b'\x07\x00\x00\x00\x02', False),
+                              (b'', False), (None, False)):
+            with self.subTest(data=data):
+                self.log.unlink(missing_ok=True)
+                if data is None:
+                    self.secure_boot_efivar.unlink()
+                else:
+                    self.secure_boot_efivar.write_bytes(data)
+                result = self.run_live(PATH=path, TEST_MODPROBE_STATUS='1',
+                                       TEST_MODPROBE_STDERR='modprobe: Key was rejected by service')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertEqual('Secure Boot is on:' in result.stdout, enabled)
+                self.assertEqual('Secure Boot may be rejecting' in result.stdout, enabled)
+                self.assertEqual('unsupported CPU or BIOS' in result.stdout, not enabled)
+                self.assertEqual(self.modules_load.exists(), enabled)
+                if enabled:
+                    self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+                    self.assertLess(result.stdout.index('Secure Boot is on:'),
+                                    result.stdout.index('Building boreas_smu'))
+                calls = self.log.read_text().splitlines()
+                self.assertIn(f'od -An -t u1 {self.secure_boot_efivar}', calls)
+                self.assertFalse(any(c.startswith('mokutil ') for c in calls), calls)
+
+    def test_smu_secure_boot_uses_mokutil_when_available(self):
+        self.enable_smu()
+        self.secure_boot_efivar.parent.mkdir(parents=True)
+        self.fake('od', 'echo "od $*" >> "$CALL_LOG"\nexit 97\n')
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.log.unlink(missing_ok=True)
+                self.secure_boot_efivar.write_bytes(b'\x07\x00\x00\x00' + bytes([not enabled]))
+                result = self.run_live(TEST_SB_STATE='SecureBoot enabled' if enabled else 'SecureBoot disabled')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual('Secure Boot is on:' in result.stdout, enabled)
+                calls = self.log.read_text().splitlines()
+                self.assertIn('mokutil --sb-state', calls)
+                self.assertFalse(any(c.startswith('od ') for c in calls), calls)
+
+    def test_smu_secure_boot_efivar_read_failure_does_not_abort(self):
+        self.enable_smu()
+        self.fake('od', 'echo "cannot read efivar" >&2\nexit 1\n')
+        result = self.run_live(PATH=self.restricted_path('mokutil'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, '')
+        self.assertNotIn('Secure Boot is on:', result.stdout)
+        self.assertIn('CPU temperature ceiling: on', result.stdout)
+        self.assertIn('Installed. UI:', result.stdout)
+
+    def test_smu_secure_boot_note_precedes_build_and_explains_load_failure(self):
+        self.enable_smu()
+        self.fake('mokutil', 'echo "mokutil $*" >> "$CALL_LOG"\nread -r answer\n'
+                            'echo "ignored mokutil diagnostic" >&2\necho "SecureBoot enabled"\n')
+        for failed_load in (False, True):
+            with self.subTest(failed_load=failed_load):
+                self.log.unlink(missing_ok=True)
+                result = self.run_with_open_stdin(TEST_MODPROBE_STATUS='1' if failed_load else '0',
+                                                  TEST_MODPROBE_STDERR='modprobe: Key was rejected by service')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                note = ('Secure Boot is on: boreas_smu loads only if it is signed with a key enrolled in MOK. '
+                        'See docs/cpu-smu.md#secure-boot.')
+                self.assertIn(note, result.stdout)
+                self.assertEqual(result.stderr, '')
+                calls = self.log.read_text().splitlines()
+                self.assertEqual([c for c in calls if c.startswith('mokutil ')], ['mokutil --sb-state'])
+                self.assertLess(calls.index('mokutil --sb-state'), calls.index('dkms add boreas-smu/1'))
+                if failed_load:
+                    warning = next(line for line in result.stdout.splitlines()
+                                   if line.startswith('Warning: boreas_smu did not load'))
+                    self.assertIn('Secure Boot may be rejecting the module until its key is enrolled. '
+                                  'After enrolling it (mokutil) and rebooting, it loads by itself.', warning)
+                    self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+                else:
+                    self.assertIn('CPU temperature ceiling: on', result.stdout)
+        # A permanent refusal with Secure Boot off still removes the boot entry.
+        self.fake('mokutil', 'echo "SecureBoot disabled"\n')
+        result = self.run_live(TEST_MODPROBE_STATUS='1',
+                               TEST_MODPROBE_STDERR='modprobe: Required key not available')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('unsupported CPU or BIOS', result.stdout)
+        self.assertNotIn('Secure Boot may be rejecting', result.stdout)
+        self.assertFalse(self.modules_load.exists())
+
+    def test_smu_foreign_load_failure_uses_the_secure_boot_warning(self):
+        self.enable_smu()
+        _, source = self.seed_foreign_smu()
+        result = self.run_live(TEST_SB_STATE='SecureBoot enabled', TEST_MODPROBE_STATUS='1',
+                               TEST_MODPROBE_STDERR='modprobe: Required key not available')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Secure Boot may be rejecting the module until its key is enrolled. '
+                      'After enrolling it (mokutil) and rebooting, it loads by itself.', result.stdout)
+        self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+        self.assertNotIn('installed by another package', result.stdout)
+        self.assertEqual(source.read_text(), 'package source\n')
+
+    def test_smu_secure_boot_key_rejections_keep_boot_entry_case_insensitively(self):
+        self.enable_smu()
+        for error in ('Key was rejected by service', 'kEy WaS rEjEcTeD by service',
+                      'Required key not available', 'REQUIRED KEY NOT AVAILABLE'):
+            with self.subTest(error=error):
+                result = self.run_live(TEST_SB_STATE='SecureBoot enabled', TEST_MODPROBE_STATUS='1',
+                                       TEST_MODPROBE_STDERR=f'modprobe: ERROR: {error}')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+                self.assertIn('Secure Boot may be rejecting the module until its key is enrolled. '
+                              'After enrolling it (mokutil) and rebooting, it loads by itself.', result.stdout)
+                self.assertNotIn('unsupported CPU or BIOS', result.stdout)
+
+    def test_smu_secure_boot_other_load_failures_remove_boot_entry(self):
+        for foreign in (False, True):
+            with self.subTest(foreign=foreign):
+                self.setUp()
+                self.enable_smu()
+                if foreign:
+                    module, source = self.seed_foreign_smu()
+                for error in ('No such device', 'Invalid argument', 'Unknown symbol in module', ''):
+                    with self.subTest(error=error):
+                        result = self.run_live(TEST_SB_STATE='SecureBoot enabled', TEST_MODPROBE_STATUS='1',
+                                               TEST_MODPROBE_STDERR=f'modprobe: {error}' if error else '',
+                                               TEST_MODPROBE_STDOUT='Key was rejected; Required key not available')
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stderr, '')
+                        self.assertFalse(self.modules_load.exists())
+                        self.assertIn('unsupported CPU or BIOS', result.stdout)
+                        self.assertNotIn('Secure Boot may be rejecting', result.stdout)
+                        if foreign:
+                            self.assertEqual(module.read_text(), 'package module\n')
+                            self.assertEqual(source.read_text(), 'package source\n')
+                            self.assertNotIn('modprobe -r boreas_smu', self.log.read_text().splitlines())
+
+    def test_smu_non_running_kernel_keeps_boot_entry_after_non_key_load_failure(self):
+        self.enable_smu()
+        (self.live / f'usr/lib/modules/{self.kver}/build').rmdir()
+        (self.live / 'usr/lib/modules/z-next-kernel/build').mkdir(parents=True)
+        for state in ('SecureBoot enabled', 'SecureBoot disabled'):
+            with self.subTest(state=state):
+                result = self.run_live(TEST_SB_STATE=state, TEST_MODPROBE_STATUS='1',
+                                       TEST_MODPROBE_STDERR='modprobe: Module boreas_smu not found')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('unsupported CPU or BIOS', result.stdout)
+                self.assertNotIn('Secure Boot may be rejecting', result.stdout)
+                self.assertEqual(self.modules_load.read_text(), 'boreas_smu\n')
+
+    def test_smu_foreign_load_failure_without_secure_boot_removes_boot_entry(self):
+        self.enable_smu()
+        module, source = self.seed_foreign_smu()
+        result = self.run_live(TEST_SB_STATE='SecureBoot disabled', TEST_MODPROBE_STATUS='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.modules_load.exists())
+        self.assertIn('unsupported CPU or BIOS', result.stdout)
+        self.assertNotIn('Secure Boot may be rejecting', result.stdout)
+        self.assertNotIn('modprobe -r boreas_smu', self.log.read_text().splitlines())
+        self.assertEqual(module.read_text(), 'package module\n')
+        self.assertEqual(source.read_text(), 'package source\n')
+
+    def test_smu_off_unloads_but_keeps_foreign_module_and_source_files(self):
+        self.enable_smu()
+        module, source = self.seed_foreign_smu()
+        (self.live / 'etc/boreas/smu').unlink()
+        (self.live / 'etc/boreas/smu-off').touch()
+        self.modules_load.write_text('boreas_smu\n')
+        result = self.run_live()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text().splitlines()
+        self.assertIn('modprobe -r boreas_smu', calls)
+        self.assertIn('dkms remove boreas-smu/1 --all', calls)
+        self.assertNotIn('dkms add boreas-smu/1', calls)
+        self.assertFalse(self.modules_load.exists())
+        self.assertEqual(module.read_text(), 'package module\n')
+        self.assertEqual(source.read_text(), 'package source\n')
+
+    def test_uninstall_keeps_foreign_module_and_sources_and_dkms_reads_eof(self):
+        self.enable_smu()
+        module, source = self.seed_foreign_smu()
+        self.modules_load.write_text('boreas_smu\n')
+        self.fake('modinfo', 'read -r answer\nprintf "%s\\n" "$TEST_MODULE_PATH"\n')
+        self.fake('dkms', 'echo "dkms $*" >> "$CALL_LOG"\nread -r answer\nexit 0\n')
+        result = self.run_with_open_stdin(script=self.uninstall_script())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Removed. Settings are kept', result.stdout)
+        calls = self.log.read_text().splitlines()
+        self.assertIn('modprobe -r boreas_smu', calls)
+        self.assertIn(f'dkms status -m boreas-smu -v 1 -k {self.kver}', calls)
+        self.assertIn('dkms remove boreas-smu/1 --all', calls)
+        self.assertFalse(self.modules_load.exists())
+        self.assertEqual(module.read_text(), 'package module\n')
+        self.assertEqual(source.read_text(), 'package source\n')
+
+    def test_uninstall_stale_dkms_entries_keep_foreign_sources(self):
+        for status in ('boreas-smu/1: added\n',
+                       'boreas-smu/1, test-kernel, x86_64: added\n',
+                       'boreas-smu/1, other-kernel, x86_64: installed\n',
+                       'boreas-smu/1, test-kernel, x86_64: added\n'
+                       'boreas-smu/1, other-kernel, x86_64: installed\n'):
+            with self.subTest(status=status):
+                self.setUp()
+                self.enable_smu()
+                module, source = self.seed_foreign_smu()
+                result = self.run_live(script=self.uninstall_script(), TEST_DKMS_STATUS=status)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(source.is_file())
+                self.assertEqual(source.read_text(), 'package source\n')
+                self.assertEqual(module.read_text(), 'package module\n')
+                self.assertIn(f'dkms status -m boreas-smu -v 1 -k {self.kver}', self.log.read_text().splitlines())
+                self.assertFalse(self.modules_load.exists())
+
+    def test_uninstall_without_dkms_owns_dkms_paths_or_existing_sources(self):
+        for directory in ('updates/dkms', 'extra/boreas-smu', 'updates'):
+            for has_source in (False, True):
+                with self.subTest(directory=directory, has_source=has_source):
+                    self.setUp()
+                    self.enable_smu()
+                    module, source = self.seed_foreign_smu(directory=directory)
+                    if not has_source:
+                        source.unlink()
+                        source.parent.rmdir()
+                    self.fake('rm', 'echo "rm $*" >> "$CALL_LOG"\n'
+                                    f'exec {shlex.quote(shutil.which("rm"))} "$@"\n')
+                    self.modules_load.write_text('boreas_smu\n')
+                    result = self.run_live(script=self.uninstall_script(), PATH=self.restricted_path('dkms'))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    owned = directory == 'updates/dkms' or has_source
+                    calls = self.log.read_text().splitlines()
+                    self.assertEqual(f'rm -rf {source.parent}' in calls, owned)
+                    self.assertFalse(source.parent.exists())
+                    self.assertEqual(module.read_text(), 'package module\n')
+                    self.assertIn('modprobe -r boreas_smu', calls)
+                    self.assertFalse(self.modules_load.exists())
+
+    def test_smu_mktemp_failure_continues_without_log_tail_or_removing_dev_null(self):
+        self.enable_smu()
+        self.fake('mktemp', 'echo "/unusable-log"\necho "no temporary space" >&2\nexit 1\n')
+        self.fake('tail', 'echo "tail $*" >> "$CALL_LOG"\nexit 97\n')
+        self.fake('rm', 'echo "rm $*" >> "$CALL_LOG"\n'
+                        'for path do\n    [ "$path" != /dev/null ] || exit 97\ndone\n'
+                        f'exec {shlex.quote(shutil.which("rm"))} "$@"\n')
+        self.fake('dkms', 'echo "dkms $*" >> "$CALL_LOG"\nread -r answer\n'
+                          'if [ "$1" = "$TEST_DKMS_FAIL" ]; then\n'
+                          '    echo "dkms failure details" >&2\nexit 1\nfi\n')
+        for failed in ('none', 'add', 'install'):
+            with self.subTest(command=failed):
+                self.log.unlink(missing_ok=True)
+                result = self.run_with_open_stdin(TEST_DKMS_FAIL=failed)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertIn('Installed. UI:', result.stdout)
+                self.assertNotIn('dkms failure details', result.stdout)
+                self.assertEqual(self.modules_load.exists(), failed == 'none')
+                if failed != 'none':
+                    self.assertIn('module could not be built; using power-feedback', result.stdout)
+                calls = self.log.read_text().splitlines()
+                self.assertIn('dkms add boreas-smu/1', calls)
+                if failed != 'add':
+                    self.assertIn(f'dkms install boreas-smu/1 -k {self.kver}', calls)
+                self.assertFalse(any(c.startswith('tail ') for c in calls), calls)
+                self.assertFalse(any(c.startswith('rm ') and '/dev/null' in c for c in calls), calls)
+                self.assertEqual(list(self.smu_logs.iterdir()), [])
 
     def test_real_install_removes_stale_files_and_keeps_admin_file_with_notice(self):
         stale, admin = self.seed(self.live)

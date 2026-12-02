@@ -87,6 +87,8 @@ sudo modprobe boreas_smu && sudo systemctl try-restart boreasd   # or reboot
 
 Remove it with `sudo pacman -R boreas-smu-dkms`. More in [cpu-smu.md](cpu-smu.md).
 
+With Secure Boot on, the module must be signed. See [Secure Boot](cpu-smu.md#secure-boot).
+
 ## What the installer changes
 
 - It masks `asusd`, `asus-shutdown`, `supergfxd` and `power-profiles-daemon`. It enables `boreasd`.

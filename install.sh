@@ -141,13 +141,38 @@ fi
 # module knows defaults on. A failed build or unsupported CPU is only a warning: power-feedback stays.
 SMU_PKG=boreas-smu
 SMU_VER=1
+# modinfo defaults to the running kernel. Its DKMS path or an installed DKMS entry
+# for this kernel establishes ownership; without dkms, the source directory does too.
+smu_foreign=""
+smu_module=$(modinfo -n boreas_smu </dev/null 2>/dev/null || true)
+case "$smu_module" in
+    /*/updates/dkms/*) ;; # DKMS's file remains ours even after dkms itself was removed
+    /*)
+        smu_foreign="$smu_module"
+        if command -v dkms >/dev/null 2>&1; then
+            smu_kernel=$(uname -r)
+            smu_dkms_status=$(dkms status -m "$SMU_PKG" -v "$SMU_VER" -k "$smu_kernel" </dev/null 2>/dev/null || true)
+            while IFS= read -r smu_entry; do
+                case "$smu_entry" in
+                    "$SMU_PKG/$SMU_VER, $smu_kernel, "*": installed"*) smu_foreign="" ;;
+                esac
+            done <<EOF
+$smu_dkms_status
+EOF
+        elif [ -d "/usr/src/$SMU_PKG-$SMU_VER" ]; then
+            smu_foreign=""
+        fi
+        ;;
+esac
 smu_off() {
     rm -f /etc/modules-load.d/boreas-smu.conf
     modprobe -r boreas_smu 2>/dev/null || true
     if command -v dkms >/dev/null 2>&1; then
-        dkms remove "$SMU_PKG/$SMU_VER" --all >/dev/null 2>&1 || true
+        dkms remove "$SMU_PKG/$SMU_VER" --all </dev/null >/dev/null 2>&1 || true
     fi
-    rm -rf "/usr/src/$SMU_PKG-$SMU_VER"
+    if [ -z "$smu_foreign" ]; then
+        rm -rf "/usr/src/$SMU_PKG-$SMU_VER"
+    fi
 }
 # The running service gives the CPU its default ceiling back when it stops; it must do that while the
 # module and the opt-in are still here (boreas-setup enable starts it again below; a switched-off
@@ -163,39 +188,96 @@ systemctl stop boreasd.service 2>/dev/null || true
 (cd "$SRC" && python3 -m boreas.ryzen install-choice) ||
     echo "Warning: the CPU temperature ceiling choice could not be saved; keeping the one in /etc/boreas"
 if [ -f /etc/boreas/smu ]; then
-    smu_off  # a rebuild from these sources, also after an update of the module
-    if ! command -v dkms >/dev/null 2>&1; then
+    smu_secure_boot=""
+    if command -v mokutil >/dev/null 2>&1; then
+        case "$(mokutil --sb-state </dev/null 2>/dev/null || true)" in
+            *"SecureBoot enabled"*)
+                smu_secure_boot=1
+                ;;
+        esac
+    else
+        smu_secure_boot_efivar=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+        smu_secure_boot_byte=$(od -An -t u1 "$smu_secure_boot_efivar" 2>/dev/null |
+            awk 'NF {byte=$NF} END {print byte}')
+        [ "$smu_secure_boot_byte" != 1 ] || smu_secure_boot=1
+    fi
+    if [ -n "$smu_secure_boot" ]; then
+        echo "Secure Boot is on: boreas_smu loads only if it is signed with a key enrolled in MOK. See docs/cpu-smu.md#secure-boot."
+    fi
+    smu_built=""
+    if [ -z "$smu_foreign" ]; then
+        smu_off  # a rebuild from these sources, also after an update of the module
+    fi
+    if [ -n "$smu_foreign" ]; then
+        : # use the other package's module without unloading or rebuilding it
+    elif ! command -v dkms >/dev/null 2>&1; then
         echo "Warning: the CPU temperature ceiling needs dkms and the kernel headers" \
             "(Arch/CachyOS: sudo pacman -S dkms linux-headers); using power-feedback; BOREAS_SMU=0 switches it off"
     else
         install -d "/usr/src/$SMU_PKG-$SMU_VER"
         install -m644 "$SRC/smu/boreas_smu.c" "$SRC/smu/Makefile" "$SRC/smu/dkms.conf" "/usr/src/$SMU_PKG-$SMU_VER/"
-        smu_built=""
-        if dkms add "$SMU_PKG/$SMU_VER" >/dev/null 2>&1; then
+        if smu_log=$(mktemp 2>/dev/null); then
+            trap 'rm -f "$smu_log"' 0
+        else
+            smu_log=/dev/null
+        fi
+        smu_added=""
+        if dkms add "$SMU_PKG/$SMU_VER" </dev/null >"$smu_log" 2>&1; then
+            smu_added=1
             # every installed kernel with headers, not only the running one
             for k in /usr/lib/modules/*; do
                 [ -d "$k/build" ] || continue
                 kv=${k##*/}
-                if dkms install "$SMU_PKG/$SMU_VER" -k "$kv" >/dev/null 2>&1; then
+                echo "Building boreas_smu for kernel $kv (this can take a few minutes)"
+                if dkms install "$SMU_PKG/$SMU_VER" -k "$kv" </dev/null >"$smu_log" 2>&1; then
                     smu_built="$smu_built $kv"
                 else
                     echo "Warning: the CPU temperature ceiling module did not build for kernel $kv" \
                         "(see /var/lib/dkms/$SMU_PKG/$SMU_VER/build/make.log)"
+                    if [ "$smu_log" != /dev/null ]; then
+                        tail -n 15 "$smu_log" | sed 's/^/    /'
+                    fi
                 fi
             done
         fi
         if [ -z "$smu_built" ]; then
             echo "Warning: the CPU temperature ceiling module could not be built; using power-feedback"
-        else
-            printf 'boreas_smu\n' > /etc/modules-load.d/boreas-smu.conf
-            if modprobe boreas_smu 2>/dev/null; then
-                echo "CPU temperature ceiling: on (kernel module boreas_smu)"
+            if [ -z "$smu_added" ] && [ "$smu_log" != /dev/null ]; then
+                tail -n 15 "$smu_log" | sed 's/^/    /'
+            fi
+        fi
+        if [ "$smu_log" != /dev/null ]; then
+            rm -f "$smu_log"
+        fi
+        trap - 0
+    fi
+    if [ -n "$smu_foreign" ] || [ -n "$smu_built" ]; then
+        printf 'boreas_smu\n' > /etc/modules-load.d/boreas-smu.conf
+        if smu_modprobe_error=$(modprobe boreas_smu 2>&1 >/dev/null); then
+            if [ -n "$smu_foreign" ]; then
+                echo "CPU temperature ceiling: using boreas_smu installed by another package ($smu_foreign)"
             else
-                # built for the running kernel and still refused: this CPU or BIOS (no \_SB.AM00) is not
-                # one it serves, so it is not loaded at every boot either
-                case " $smu_built " in
-                    *" $(uname -r) "*) rm -f /etc/modules-load.d/boreas-smu.conf ;;
+                echo "CPU temperature ceiling: on (kernel module boreas_smu)"
+            fi
+        else
+            # Only a key rejection warrants keeping the boot entry for enrollment and reboot.
+            smu_key_rejected=""
+            if [ -n "$smu_secure_boot" ]; then
+                case "$(printf '%s' "$smu_modprobe_error" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+                    *"key was rejected"*|*"required key not available"*) smu_key_rejected=1 ;;
                 esac
+            fi
+            if [ -n "$smu_key_rejected" ]; then
+                echo "Warning: boreas_smu did not load; using power-feedback. Secure Boot may be rejecting the module until its key is enrolled." \
+                    "After enrolling it (mokutil) and rebooting, it loads by itself."
+            else
+                if [ -n "$smu_foreign" ]; then
+                    rm -f /etc/modules-load.d/boreas-smu.conf
+                else
+                    case " $smu_built " in
+                        *" $(uname -r) "*) rm -f /etc/modules-load.d/boreas-smu.conf ;;
+                    esac
+                fi
                 echo "Warning: boreas_smu did not load (unsupported CPU or BIOS, see: journalctl -k -g boreas_smu);" \
                     "using power-feedback"
             fi

@@ -52,7 +52,8 @@ The installer says so before it builds the module. It never creates or enrolls k
 - Some distributions sign DKMS modules on their own. They may ask you to enroll the key with
   `mokutil` and confirm it at the next boot. The installer keeps the module in the boot list, so
   after that reboot it loads by itself.
-- On Fedora, akmods can build and sign the module instead of DKMS.
+- On Fedora, if DKMS causes trouble, akmods can build and sign the module instead. The steps are in
+  [packaging/fedora/README.md](../packaging/fedora/README.md).
 - A `boreas_smu` that another package installed (for example akmods) is used as it is. The installer
   does not remove or rebuild it. It only unloads it when you switch the ceiling off.
 

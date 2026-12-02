@@ -59,5 +59,5 @@ echo "boreas_smu" > %{buildroot}%{_modulesloaddir}/boreas_smu.conf
 %endif
 
 %changelog
-* Tue Dec 01 2026 Builder <builder@localhost> - 1-1
-- Fix kmodtool invocation to allow akmods to build kernel-versioned kmod RPMs
+* Tue Dec 01 2026 DarshK35 <darsh.kumar2002@gmail.com> - 1-1
+- Initial package

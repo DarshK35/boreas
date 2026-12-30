@@ -1,6 +1,6 @@
 """Built-in display refresh rate. Runs in the user session, never in the root service.
 
-One backend per display tool: kscreen-doctor (KDE), gdctl (GNOME 48+), hyprctl (Hyprland),
+One backend per display tool: kscreen-doctor (KDE), gdctl (GNOME 48+), mutter (GNOME 3.0+), hyprctl (Hyprland),
 wlr-randr (sway and other wlroots desktops) and xrandr (X11 sessions only: under Wayland it talks to
 XWayland, which does not report the panel's real rates)."""
 
@@ -8,11 +8,14 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 from typing import Any
+
+from gi.repository import GLib, Gio
 
 READ_TIMEOUT = 5
 WRITE_TIMEOUT = 10
@@ -345,6 +348,220 @@ class GnomeScreenDriver(ScreenDriver):
         return _run(argv, WRITE_TIMEOUT) is not None
 
 
+# ---------------------------------------------------------------- mutter (GNOME 3.0+)
+
+class MutterScreenDriver(ScreenDriver):
+    # Storage Class
+    class DisplayConfig:
+        METHOD_VERIFY = 0
+        METHOD_TEMPORARY = 1
+        METHOD_PERSISTENT = 2
+
+        def __init__(self) -> None:
+            self.serial: int = 0
+            self.logical_monitors: list[tuple[
+                int,
+                int,
+                float,
+                int,
+                bool,
+                list[tuple[
+                    str,
+                    str,
+                    str,
+                    str
+                ]]
+            ]] = []
+            self._active_modes: dict[
+                tuple[str, str, str, str],
+                str
+            ] = {}
+            self._monitor_props: dict[
+                tuple[str, str, str, str],
+                dict[str, Any]
+            ] = {}
+            self.apply_props: dict[str, Any] = {}
+
+            self._builtin_spec: tuple[str, str, str, str] | None = None
+            self.builtin_name: str = ""
+            self.builtin_current: float = 0.0
+            self.builtin_modes: dict[float, str] = {}
+
+
+        # Build index for the built-in display from given monitor spec and modes list
+        def _index_builtin(
+            self,
+            spec: tuple[str, str, str, str],
+            modes_raw: list[Any],
+            m_props: dict[str, Any],
+            current: Any) -> None:
+            _, width, height, curr_rate, _, _, curr_props = current
+            curr_interlace = bool(curr_props.get("is-interlaced", False))
+            curr_vrr = str(curr_props.get("refresh-rate-mode", "fixed"))
+
+            # Match current resolution and display properties to filter available refresh rates
+            candidate_modes = [
+                (str(mid), float(rate), bool(mp.get("is-preferred", False)))
+                for mid, w, h, rate, _, _, mp in modes_raw
+                if w == width
+                and h == height
+                and bool(mp.get("is-interlaced", False)) == curr_interlace
+                and str(mp.get("refresh-rate-mode", "fixed")) == curr_vrr
+            ]
+
+            by_rate: dict[float, str] = {}
+            for mid, hz, _ in candidate_modes:
+                if not any(math.isclose(hz, seen, abs_tol=1e-3) for seen in by_rate):
+                    by_rate[hz] = mid
+
+            # Update marked builtin display details
+            self._builtin_spec = spec
+            self.builtin_name = str(m_props.get("display-name") or spec[0])
+            self.builtin_current = float(curr_rate)
+            self.builtin_modes = dict(sorted(by_rate.items()))
+
+
+        def update_from_current_state(
+            self,
+            serial: int,
+            monitors: Any,
+            logical_monitors: Any,
+            properties: dict[str, Any] | None = None
+        ):
+            self.serial = int(MutterScreenDriver._unwrap(serial))
+            props = dict(MutterScreenDriver._unwrap(properties)) if properties else {}
+
+            # Build list of active monitors
+            self.logical_monitors = [
+                (
+                    int(x),
+                    int(y),
+                    float(scale),
+                    int(transform),
+                    bool(primary),
+                    [
+                        (str(c), str(v), str(p), str(s)) for c, v, p, s in m_specs
+                    ]
+                )
+                for x, y, scale, transform, primary, m_specs, _ in logical_monitors
+            ]
+            active = {spec for lm in self.logical_monitors for spec in lm[5]}
+
+            # Null initializations
+            self._active_modes = {}
+            self._monitor_props = {}
+            self._builtin_spec = None
+            self.builtin_name = ""
+            self.builtin_current = 0.0
+            self.builtin_modes = {}
+            leased: list[tuple[str, str, str, str]] = []
+
+            for (c, v, p, s), modes_raw, m_props in MutterScreenDriver._unwrap(monitors):
+                spec = (str(c), str(v), str(p), str(s))
+
+                if spec in active:
+                    current = next(m for m in modes_raw if m[6].get("is-current"))
+                    self._active_modes[spec] = str(current[0])
+
+                    w_props: dict[str, Any] = {}
+                    if "is-underscanning" in m_props:
+                        w_props["underscanning"] = bool(m_props["is-underscanning"])
+                    if "color-mode" in m_props:
+                        w_props["color-mode"] = int(m_props["color-mode"])
+                    self._monitor_props[spec] = w_props
+
+                    if self._builtin_spec is None and m_props.get("is-builtin"):
+                        self._index_builtin(spec, modes_raw, m_props, current)
+
+                if m_props.get("is-for-lease"):
+                    leased.append(spec)
+
+            self.apply_props = {}
+            if props.get("supports-changing-layout-mode") and "layout-mode" in props:
+                self.apply_props["layout-mode"] = int(props["layout-mode"])
+            if leased:
+                self.apply_props["monitors-for-lease"] = leased
+
+        def update_display_mode(self, mode_id: str) -> bool:
+            if self._builtin_spec is None:
+                return False
+
+            # to_apply_args will build argument list based on mode_id
+            self._active_modes[self._builtin_spec] = mode_id
+            return True
+
+        def to_apply_args(
+            self,
+            method: int = METHOD_TEMPORARY
+        ) -> tuple[int, int, list[tuple[Any, ...]], dict[str, Any]]:
+            apply_lms = [
+                (
+                    x,
+                    y,
+                    scale,
+                    transform,
+                    primary,
+                    [
+                        (
+                            spec[0], self._active_modes[spec], dict(self._monitor_props[spec])
+                        )
+                        for spec in specs
+                    ]
+                )
+                for x, y, scale, transform, primary, specs in self.logical_monitors
+            ]
+            return (self.serial, int(method), apply_lms, dict(self.apply_props))
+
+    @classmethod
+    def _unwrap(cls, value: Any) -> Any:
+        return value.unpack() if hasattr(value, "unpack") else value
+
+    _proxy: Gio.DBusProxy
+    _config: DisplayConfig
+
+    def __init__(self):
+        self._proxy = Gio.DBusProxy.new_for_bus_sync(
+            Gio.BusType.SESSION,
+            Gio.DBusProxyFlags.NONE,
+            None,
+            "org.gnome.Mutter.DisplayConfig",
+            "/org/gnome/Mutter/DisplayConfig",
+            "org.gnome.Mutter.DisplayConfig",
+            None,
+        )
+        self._config = self.DisplayConfig()
+
+    def read(self):
+        serial, monitors, logical_monitors, properties = self._proxy.call_sync(
+            "GetCurrentState",
+            None,
+            Gio.DBusCallFlags.NONE,
+            READ_TIMEOUT,
+            None
+        ).unpack()
+
+        self._config.update_from_current_state(serial, monitors, logical_monitors, properties)
+
+        return {
+            "name": self._config.builtin_name,
+            "current": self._config.builtin_current,
+            "rates": self._config.builtin_modes.keys()
+        }, None
+
+    def apply(self, info, best, extra) -> bool:
+        self._config.update_display_mode(best)
+
+        params = self._config.to_apply_args()
+        dbus_params = GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", params)
+        self._proxy.call_sync(
+            "ApplyMonitorsConfig",
+            dbus_params,
+            Gio.DBusCallFlags.NONE,
+            WRITE_TIMEOUT,
+            None
+        )
+        return True
+
 # ---------------------------------------------------------------- xrandr (X11 sessions only)
 
 class XRandrScreenDriver(ScreenDriver):
@@ -426,7 +643,7 @@ def _detect():
 
 
 def internal() -> dict | None:
-    """{'name', 'current': Hz, 'rates': {Hz: handle}, 'backend'}: the rates at the current resolution.
+    """{'name', 'current': Hz, 'rates': {Hz: handle}, 'driver'}: the rates at the current resolution.
     A handle means something only to its own backend. None without an internal panel or a supported
     display tool, and also when the tool's output has an unexpected shape."""
     return _detect()[0]

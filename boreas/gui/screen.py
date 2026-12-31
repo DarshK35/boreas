@@ -15,7 +15,6 @@ import shutil
 import subprocess
 from typing import Any
 
-from gi.repository import GLib, Gio
 
 READ_TIMEOUT = 5
 WRITE_TIMEOUT = 10
@@ -351,11 +350,22 @@ class GnomeScreenDriver(ScreenDriver):
 # ---------------------------------------------------------------- mutter (GNOME 3.0+)
 
 class MutterScreenDriver(ScreenDriver):
+    from gi.repository import Gio, GLib
+
     # Storage Class
     class DisplayConfig:
         METHOD_VERIFY = 0
         METHOD_TEMPORARY = 1
         METHOD_PERSISTENT = 2
+
+        _MONITOR_PROP_SIGS: dict[str, str] = {
+            "underscanning": "b",
+            "color-mode": "u"
+        }
+        _APPLY_PROP_SIGS: dict[str, str] = {
+            "layout-mode": "u",
+            "monitors-for-lease": "a(ssss)"
+        }
 
         def __init__(self) -> None:
             self.serial: int = 0
@@ -483,6 +493,7 @@ class MutterScreenDriver(ScreenDriver):
             if leased:
                 self.apply_props["monitors-for-lease"] = leased
 
+
         def update_display_mode(self, mode_id: str) -> bool:
             if self._builtin_spec is None:
                 return False
@@ -490,6 +501,33 @@ class MutterScreenDriver(ScreenDriver):
             # to_apply_args will build argument list based on mode_id
             self._active_modes[self._builtin_spec] = mode_id
             return True
+
+
+        def _pack_props(
+            self,
+            props: dict[str, Any],
+            signatures: dict[str, str]
+        ) -> dict[str, Any]:
+            packed: dict[str, Any] = {}
+            GLib = MutterScreenDriver.GLib
+            for k, v in props.items():
+                if isinstance(v, GLib.Variant):
+                    packed[k] = v
+                    continue
+
+                sig = signatures[k]
+                if sig == "b":
+                    packed[k] = GLib.Variant("b", bool(v))
+                elif sig == "u":
+                    packed[k] = GLib.Variant("u", int(v))
+                elif sig == "a(ssss)":
+                    packed[k] = GLib.Variant(\
+                        "a(ssss)",
+                        [tuple(str(part) for part in spec) for spec in v]
+                    )
+                else:
+                    packed[k] = GLib.Variant(sig, v)
+            return packed
 
         def to_apply_args(
             self,
@@ -506,10 +544,7 @@ class MutterScreenDriver(ScreenDriver):
                         (
                             spec[0],
                             self._active_modes[spec],
-                            {
-                                str(k): (v if isinstance(v, GLib.Variant) else GLib.Variant("v", v))
-                                for k, v in self._monitor_props[spec]
-                            }
+                            self._pack_props(self._monitor_props[spec], self._MONITOR_PROP_SIGS)
                         )
                         for spec in specs
                     ]
@@ -520,10 +555,7 @@ class MutterScreenDriver(ScreenDriver):
                 self.serial,
                 int(method),
                 apply_lms,
-                {
-                    str(k): (v if isinstance(v, GLib.Variant) else GLib.Variant("v", v))
-                    for k, v in self.apply_props
-                }
+                self._pack_props(self.apply_props, self._APPLY_PROP_SIGS)
             )
 
     @classmethod
@@ -534,9 +566,9 @@ class MutterScreenDriver(ScreenDriver):
     _config: DisplayConfig
 
     def __init__(self):
-        self._proxy = Gio.DBusProxy.new_for_bus_sync(
-            Gio.BusType.SESSION,
-            Gio.DBusProxyFlags.NONE,
+        self._proxy = self.Gio.DBusProxy.new_for_bus_sync(
+            self.Gio.BusType.SESSION,
+            self.Gio.DBusProxyFlags.NONE,
             None,
             "org.gnome.Mutter.DisplayConfig",
             "/org/gnome/Mutter/DisplayConfig",
@@ -549,8 +581,8 @@ class MutterScreenDriver(ScreenDriver):
         serial, monitors, logical_monitors, properties = self._proxy.call_sync(
             "GetCurrentState",
             None,
-            Gio.DBusCallFlags.NONE,
-            READ_TIMEOUT,
+            self.Gio.DBusCallFlags.NONE,
+            READ_TIMEOUT * 1000,
             None
         ).unpack()
 
@@ -566,12 +598,12 @@ class MutterScreenDriver(ScreenDriver):
         self._config.update_display_mode(self._config.builtin_modes[best])
 
         params = self._config.to_apply_args()
-        dbus_params = GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", params)
+        dbus_params = self.GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", params)
         self._proxy.call_sync(
             "ApplyMonitorsConfig",
             dbus_params,
-            Gio.DBusCallFlags.NONE,
-            WRITE_TIMEOUT,
+            self.Gio.DBusCallFlags.NONE,
+            WRITE_TIMEOUT * 1000,
             None
         )
         return True

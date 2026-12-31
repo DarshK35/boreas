@@ -419,6 +419,7 @@ class MutterScreenDriver(ScreenDriver):
             self.builtin_name = str(m_props.get("display-name") or spec[0])
             self.builtin_current = float(curr_rate)
             self.builtin_modes = dict(sorted(by_rate.items()))
+            self.builtin_modes = {round(float(k)): v for k, v in self.builtin_modes.items()}
 
 
         def update_from_current_state(
@@ -503,14 +504,27 @@ class MutterScreenDriver(ScreenDriver):
                     primary,
                     [
                         (
-                            spec[0], self._active_modes[spec], dict(self._monitor_props[spec])
+                            spec[0],
+                            self._active_modes[spec],
+                            {
+                                str(k): (v if isinstance(v, GLib.Variant) else GLib.Variant("v", v))
+                                for k, v in self._monitor_props[spec]
+                            }
                         )
                         for spec in specs
                     ]
                 )
                 for x, y, scale, transform, primary, specs in self.logical_monitors
             ]
-            return (self.serial, int(method), apply_lms, dict(self.apply_props))
+            return (
+                self.serial,
+                int(method),
+                apply_lms,
+                {
+                    str(k): (v if isinstance(v, GLib.Variant) else GLib.Variant("v", v))
+                    for k, v in self.apply_props
+                }
+            )
 
     @classmethod
     def _unwrap(cls, value: Any) -> Any:
@@ -545,11 +559,11 @@ class MutterScreenDriver(ScreenDriver):
         return {
             "name": self._config.builtin_name,
             "current": self._config.builtin_current,
-            "rates": self._config.builtin_modes.keys()
+            "rates": {round(float(k)): v for k, v in self._config.builtin_modes.items()}
         }, None
 
     def apply(self, info, best, extra) -> bool:
-        self._config.update_display_mode(best)
+        self._config.update_display_mode(self._config.builtin_modes[best])
 
         params = self._config.to_apply_args()
         dbus_params = GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", params)
@@ -613,7 +627,7 @@ class XRandrScreenDriver(ScreenDriver):
 
 _BACKENDS: dict[str, tuple[str, type[ScreenDriver]]] = {
     "kscreen": ("kscreen-doctor", KdeScreenDriver),
-    "gdctl": ("gdctl", GnomeScreenDriver),
+    "gdctl": ("gdctl", MutterScreenDriver),
     "hyprctl": ("hyprctl", HyprScreenDriver),
     "wlr-randr": ("wlr-randr", WlrScreenDriver),
     "xrandr": ("xrandr", XRandrScreenDriver),
